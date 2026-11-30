@@ -1,0 +1,53 @@
+crates/greeg-index/src/fresh.rs
+  s_43d2c41b513e89::t_f5ab47b634cda3 58,837,1151
+crates/greeg-index/src/lib.rs
+  s_43d2c41b513e89::t_7c47c55d2cff51 143
+crates/greeg-index/tests/index.rs
+  s_43d2c41b513e89::t_4daec9514b9b55 781-802
+crates/greeg-index/tests/snapshot.rs
+  s_43d2c41b513e89::t_59bcc25b2d646b 282,331-332
+crates/greeg-query/src/indexed.rs
+  s_43d2c41b513e89::t_0f0e05650bb64f 203,484-485,634,662
+crates/greeg-query/src/outcome.rs
+  s_43d2c41b513e89::t_b5fdeb0b9045b2 76-77,139-143
+crates/greeg-query/src/verbs.rs
+  s_43d2c41b513e89::t_b5e5b9d58c0e44 1877
+crates/greeg/src/doctor.rs
+  s_43d2c41b513e89::t_28309f6a07e1bf 160
+crates/greeg/src/json_native.rs
+  s_43d2c41b513e89::t_301c6e60c8e1d6 106,123
+crates/greeg/src/main.rs
+  s_43d2c41b513e89::t_e9cabd712c9088 757
+crates/greeg/tests/cli.rs
+  s_7f8292a975a22e::t_817f37ed45be94 5404-5546
+references/ARCHITECTURE.md
+  s_43d2c41b513e89::t_68a20c7947f748 600-605
+references/JSON.md
+  s_7f8292a975a22e::t_a6898f9253d652 68-70,101-102,104
+references/USAGE.md
+  s_43d2c41b513e89::t_44d874c6c7e856 192-196
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7e511821b2f34caf8d92587b043eb3eed76a0997",
+  "prompts": {},
+  "sessions": {
+    "s_43d2c41b513e89": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "80d2d9fc-a8d3-4d4b-8ac3-2ad15d7896ce",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    },
+    "s_7f8292a975a22e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "60adec79-83a2-43ce-913b-fc782bf45fa5",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
