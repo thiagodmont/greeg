@@ -1,0 +1,57 @@
+crates/greeg-index/src/build.rs
+  s_07d4c611047068::t_afc31de437d0f8 241
+crates/greeg-query/src/impact_diff.rs
+  s_0e529c9870e8d4::t_7248e94a9cd9f6 61-62,359,394,492
+crates/greeg-query/src/indexed.rs
+  s_07d4c611047068::t_ac3c0877d2de80 1077,1175
+crates/greeg-query/src/lib.rs
+  s_0e529c9870e8d4::t_c033ff1651419c 547-549,1772-1781,1783,1789,1798-1806,2447-2568,2576-2579,2590-2639,2762,2797-2802,2844,2938-2945,2978-2983,3064-3066,3108-3113,3124-3129,4178-4211
+crates/greeg-query/src/outcome.rs
+  s_07d4c611047068::t_71c1197bf761c2 87-89,117,135-142,166,168-174,193,198-209,282-307
+crates/greeg-query/src/shape.rs
+  s_07d4c611047068::t_0a9b70eae066ca 78-79,486
+crates/greeg-query/src/verbs.rs
+  s_07d4c611047068::t_41a8417adbf43c 60-61,619-621,712-714,764-771,773,779,853-857,1136-1137,1377,1380,1463
+crates/greeg/src/explain.rs
+  s_07d4c611047068::t_d89283090f76dc 84,177-179
+crates/greeg/src/json_native.rs
+  s_07d4c611047068::t_b5fd6905256462 106-109,208,380,442-443,469,492-493,527,557-558,608,649-650,674,761-762,800
+crates/greeg/src/main.rs
+  s_07d4c611047068::t_ddc1113ba61ee3 1107,2567,2598-2599,2610-2612
+crates/greeg/src/verbs_out.rs
+  s_0e529c9870e8d4::t_ab69c1bc92b196 50,61-89,114-116,386,662,1270,2025
+crates/greeg/tests/cli.rs
+  s_07d4c611047068::t_a4cae72eb4f28d 149-160,4922,4935,5588-5770
+crates/greeg/tests/hooks.rs
+  s_07d4c611047068::t_80da860b30c8c5 1526-1586
+references/ARCHITECTURE.md
+  s_07d4c611047068::t_3619ac264f4447 864-865,873-874,881-890
+references/JSON.md
+  s_07d4c611047068::t_b35c9f0c74f65e 96,101,172-173,256-259
+references/USAGE.md
+  s_07d4c611047068::t_6ff3087915341b 25-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d129ae5023705797cff1e4ca7219d192f0c88420",
+  "prompts": {},
+  "sessions": {
+    "s_07d4c611047068": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5ad91dbf-2bd2-4723-9a2e-76d609099839",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    },
+    "s_0e529c9870e8d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cb55b092-41c5-4718-9ba9-90020bd602af",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
