@@ -103,7 +103,7 @@ impl OutcomeRec {
             rung: o.rung.name(),
             total: o.total,
             shown: o.shown,
-            complete: o.complete() && o.capped.is_none(),
+            complete: o.complete() && o.capped.is_none() && !o.unchecked(),
             source: o.source,
             fresh: o.fresh,
             deferred: o.deferred,
@@ -120,7 +120,7 @@ impl OutcomeRec {
             exit: 0,
             exact: true,
             rung: "exact",
-            complete,
+            complete: complete && !o.unchecked(),
             truncated_by: Outcome {
                 shown: if complete { o.total } else { 0 },
                 ..o.clone()

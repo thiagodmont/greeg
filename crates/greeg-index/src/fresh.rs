@@ -55,7 +55,7 @@ pub struct Changes {
     /// The event database that id belongs to, read with it (`fsevents_uuid`).
     pub fsevents_uuid: String,
     /// When the check began to read the tree (unix ms): the manifest is
-    /// verified as of then, so the TTL never covers a change made during it.
+    /// verified as of then, so a change made during it is seen by the next check.
     pub checked_ms: u64,
     /// This check found that the file system does not keep inode numbers
     /// (`classify_all`); `apply` records it in the manifest.
@@ -129,9 +129,6 @@ impl Changes {
     }
 }
 
-/// Skip the check when the index was verified this recently. Kept short:
-/// an agent never edits and searches within 100 ms, but scripts can.
-pub const TTL_MS: u64 = 100;
 /// FSEvents normally reports a 60–75k-file tree in 9–15 ms, but the daemon is intermittently slow
 /// (135 ms+ in roughly 1 run in 10–30 on the reference machine, cause unknown); past this cutoff
 /// the check falls through to the stat pass (≈ 41 ms on 66k files), bounding the worst case at
@@ -837,7 +834,7 @@ fn event_rel<'a>(root: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     }
 }
 
-/// The check to run when `Auto` must not trust the TTL stamp: a retry after
+/// The check to run for an explicit choice of method: a retry after
 /// another writer published, or the detached refresh of an answer-first
 /// query. FSEvents on large macOS trees, else the stat pass.
 pub fn explicit_mode(idx: &Index) -> Mode {
@@ -1106,9 +1103,6 @@ fn check_tree(idx: &Index, root: &Path, mode: Mode, threads: usize) -> Option<Ch
             check_fsevents(idx, root, threads).or_else(|| Some(check_stat(idx, root, threads)))
         }
         Mode::Auto => {
-            if verified_within(idx.manifest.verified_unix_ms, now_ms(), TTL_MS) {
-                return None;
-            }
             // FSEvents costs ~10 ms of stream setup regardless of tree size; the
             // stat pass is cheaper below a few thousand files (measured 0.8 ms at 849).
             if cfg!(target_os = "macos")
@@ -1154,7 +1148,7 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     let cursor_moves = fsid != 0 && (m0.fsevents_id > fsid || m0.fsevents_uuid != uuid);
     if ch.is_empty() {
         let now = now_ms();
-        // nothing to publish: refresh the TTL stamp, at most once per second
+        // nothing to publish: refresh the verification stamp, at most once per second
         if !ch.no_ino
             && !cursor_moves
             && verified_within(idx.manifest.verified_unix_ms, now, VERIFY_WRITE_MS)

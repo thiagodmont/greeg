@@ -7,10 +7,11 @@ use greeg_index::build::{
 };
 use greeg_index::fresh::{self, Mode};
 use greeg_index::snapshot::{MAX_REMOVALS, OPEN_ATTEMPTS, RETIRED_BUILDS, expire_retired, gen_dir};
-use greeg_index::{Index, format, read_manifest, write_manifest};
+use greeg_index::{Index, format, now_ms, read_manifest, write_manifest};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 struct Tmp {
@@ -279,7 +280,7 @@ fn an_idle_index_drops_retired_entries_on_its_next_check() {
     build(&t.root, &t.dir, &opts()).unwrap();
     let previous = t.dir.join(gen_dir(read_manifest(&t.dir).unwrap().epoch));
     build(&t.root, &t.dir, &opts()).unwrap();
-    // the grace period, and the TTL stamp, are long past
+    // the grace period and the verification stamp are long past
     let mut m = read_manifest(&t.dir).unwrap();
     assert!(!m.retired.is_empty());
     for r in &mut m.retired {
@@ -328,8 +329,8 @@ fn phase_two_does_not_revive_an_abandoned_build() {
     assert!(Index::open(&t.dir).is_err());
 }
 
-/// Longer than the TTL, so only a stamp from before the change can make the
-/// next check run.
+/// How long the writer stalls after the change, so a stamp taken at publish
+/// would be strictly later than the add.
 const SLOW_PUBLISH: Duration = Duration::from_millis(150);
 
 fn added_by_next_check(t: &Tmp) -> bool {
@@ -344,13 +345,19 @@ fn added_by_next_check(t: &Tmp) -> bool {
 fn a_file_added_while_a_build_runs_is_found_by_the_next_check() {
     let t = tree();
     let root = t.root.clone();
+    let added_at = Arc::new(AtomicU64::new(0));
+    let at = added_at.clone();
     after_walk_on_this_thread(Some(Box::new(move || {
+        at.store(now_ms(), Ordering::Relaxed);
         fs::write(root.join("src/late.rs"), "pub fn late() {}\n").unwrap();
         std::thread::sleep(SLOW_PUBLISH);
     })));
     let built = build(&t.root, &t.dir, &opts());
     after_walk_on_this_thread(None);
     built.unwrap();
+    let before_add = added_at.load(Ordering::Relaxed);
+    assert!(before_add > 0, "the walk hook ran");
+    assert!(read_manifest(&t.dir).unwrap().verified_unix_ms <= before_add);
     assert!(added_by_next_check(&t));
 }
 
@@ -364,8 +371,10 @@ fn a_file_added_while_a_delta_publishes_is_found_by_the_next_check() {
     fs::write(t.root.join("src/util.rs"), "pub fn helper_beta() {}\n").unwrap();
     let idx = Index::open(&t.dir).unwrap();
     let ch = fresh::check(&idx, &t.root, Mode::Stat, 1).unwrap();
+    let before_add = now_ms();
     fs::write(t.root.join("src/late.rs"), "pub fn late() {}\n").unwrap();
     std::thread::sleep(SLOW_PUBLISH);
     assert_eq!(fresh::apply(&idx, &t.root, &ch).unwrap(), 1);
+    assert!(read_manifest(&t.dir).unwrap().verified_unix_ms <= before_add);
     assert!(added_by_next_check(&t));
 }

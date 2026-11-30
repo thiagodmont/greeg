@@ -561,6 +561,9 @@ pub struct Stats {
     pub fresh_changed: usize,
     /// Changed files answered from disk this query; the delta follows the answer.
     pub fresh_deferred: usize,
+    /// The check found changes the index does not hold yet (files,
+    /// directories or skipped children): a later read must check again.
+    pub fresh_pending: bool,
     pub plan: String,
     /// Why the index did not answer: empty when it did, `not used` under
     /// `--no-index`.
@@ -2922,10 +2925,40 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
         return Ok(r);
     }
     let mut elapsed = r.stats.elapsed_ms;
+    let asked = o;
+    // One check per command: when the first answer's check found nothing
+    // changed, the rungs below read the index it settled. Deferred changes
+    // (hidden or ignored files and directories too) are not in the index,
+    // so then each rung checks again.
+    let checked = (r.stats.source != "scan"
+        && r.stats.fresh_method != "none"
+        && r.stats.fresh_changed == 0
+        && !r.stats.fresh_pending)
+        .then_some((r.stats.fresh_method, r.stats.fresh_ms));
+    let settled;
+    let o = match checked {
+        Some(_) => {
+            settled = Options {
+                fresh: greeg_index::fresh::Mode::None,
+                ..o.clone()
+            };
+            &settled
+        }
+        None => o,
+    };
+    let reuse = |r: &mut ScanResult| {
+        if let Some((method, ms)) = checked
+            && r.stats.source != "scan"
+        {
+            r.stats.fresh_method = method;
+            r.stats.fresh_ms = ms;
+        }
+    };
     if o.word {
         let mut o2 = o.clone();
         o2.word = false;
         let mut r2 = scan_once(&o2, &plain, None)?;
+        reuse(&mut r2);
         elapsed += r2.stats.elapsed_ms;
         if r2.stats.total_hits > 0 {
             r2.rung = Rung::NoWord;
@@ -2939,6 +2972,7 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
         o2.case_insensitive = true;
         o2.word = false;
         let mut r2 = scan_once(&o2, &plain, None)?;
+        reuse(&mut r2);
         elapsed += r2.stats.elapsed_ms;
         if r2.stats.total_hits > 0 {
             r2.rung = Rung::CaseInsensitive;
@@ -2991,11 +3025,12 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
             o2.word = true;
             o2.case_insensitive = false;
             let mut r2 = scan_once(&o2, &plain, None)?;
+            reuse(&mut r2);
             elapsed += r2.stats.elapsed_ms;
             if r2.stats.total_hits > 0 {
                 r2.rung = rung;
                 r2.stats.elapsed_ms = elapsed;
-                r2.opts = o.clone();
+                r2.opts = asked.clone();
                 return Ok(r2);
             }
         }
@@ -3887,5 +3922,109 @@ mod tests {
                 ("lambda x: x + 1", "x", Ident),
             ],
         );
+    }
+
+    /// A tree with `src/lib.rs` and 60 more files, indexed (enough files
+    /// that one added file stays below the inline-apply threshold) and
+    /// checked once, so the next check finds nothing changed.
+    fn indexed_tree(name: &str) -> (PathBuf, Options) {
+        use greeg_index::build::{BuildOpts, build};
+        let base = std::env::temp_dir().join(format!("greeg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn helper_alpha() {}\n").unwrap();
+        for i in 0..60 {
+            std::fs::write(
+                root.join(format!("src/f{i}.rs")),
+                format!("pub fn filler_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let o = Options {
+            root,
+            index_dir: Some(greeg_index::repo_of(&dir).to_path_buf()),
+            fresh: greeg_index::fresh::Mode::Auto,
+            matching: MatchingPolicy::Discover,
+            ..Default::default()
+        };
+        // directories written with the build can read as touched until a query records them
+        indexed::open_fresh(&o, 1).unwrap().expect("index opened");
+        (base, o)
+    }
+
+    #[test]
+    fn a_relaxed_search_checks_the_tree_once() {
+        let (base, o) = indexed_tree("ladder-once");
+        let o = Options {
+            pattern: "helper_alpah".into(),
+            word: true,
+            ..o
+        };
+        let before = indexed::CHECKS.with(|c| c.get());
+        let r = scan(&o).unwrap();
+        let checks = indexed::CHECKS.with(|c| c.get()) - before;
+        assert!(
+            matches!(r.rung, Rung::SplitTokens(_) | Rung::Fuzzy(_)),
+            "{:?}",
+            r.rung
+        );
+        assert!(r.stats.total_hits > 0);
+        assert_eq!(checks, 1);
+        assert_eq!(r.stats.fresh_method, "stat");
+        assert_ne!(r.stats.source, "scan");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_relaxed_search_checks_again_when_the_first_check_deferred_changes() {
+        let (base, o) = indexed_tree("ladder-deferred");
+        std::fs::write(o.root.join("src/late.rs"), "fn Zeta_Late() {}\n").unwrap();
+        let o = Options {
+            pattern: "zeta_late".into(),
+            case_insensitive: false,
+            smart_case: false,
+            ..o
+        };
+        let r = scan(&o).unwrap();
+        assert_eq!(r.rung, Rung::CaseInsensitive);
+        assert!(r.files.iter().any(|f| f.rel == b"src/late.rs"));
+        // the rung ran its own check, which found the file the index lacks
+        assert!(r.stats.fresh_changed > 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_relaxed_search_checks_again_when_the_first_check_deferred_a_hidden_file() {
+        let (base, o) = indexed_tree("ladder-hidden");
+        std::fs::write(o.root.join("src/.late.rs"), "fn Hidden_Late() {}\n").unwrap();
+        let o = Options {
+            pattern: "hidden_late".into(),
+            hidden: true,
+            case_insensitive: false,
+            smart_case: false,
+            ..o
+        };
+
+        let r = scan(&o).unwrap();
+
+        assert!(
+            r.files.iter().any(|f| f.rel == b"src/.late.rs"),
+            "the hidden file added after the build is missing: rung {:?}, files {:?}",
+            r.rung,
+            r.files
+                .iter()
+                .map(|f| String::from_utf8_lossy(&f.rel))
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
