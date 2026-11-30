@@ -728,12 +728,80 @@ pub fn def(
     Ok(res)
 }
 
-/// Definitions of `name` found by a scan's definition rules, unsorted, with
-/// the rung and source that answered, and the files over `--max-filesize`.
+/// Definitions of `name` found by a scan, unsorted, with the rung and source
+/// that answered, and the files over `--max-filesize`. Files the index would
+/// extract symbols from are parsed; the definition rules answer for the rest.
 fn scan_defs(
     o: &Options,
     name: &str,
     want_kind: Option<DefKind>,
+) -> Result<(Vec<DefEntry>, Rung, &'static str, usize)> {
+    let exact = scan_defs_pass(o, name, want_kind, crate::MatchingPolicy::Exact)?;
+    if !exact.0.is_empty() || o.matching != crate::MatchingPolicy::Discover {
+        return Ok(exact);
+    }
+    let relaxed = scan_defs_pass(o, name, want_kind, o.matching)?;
+    if relaxed.1 == Rung::Exact {
+        return Ok(exact);
+    }
+    Ok(relaxed)
+}
+
+/// Symbols of one file named as `accept` says, as `def` entries; `None` when
+/// the index would not extract the file, so the definition rules answer for it.
+fn extracted_defs(
+    f: &mut crate::FileResult,
+    accept: &dyn Fn(&str) -> bool,
+    all: bool,
+    want_kind: Option<DefKind>,
+) -> Option<Vec<DefEntry>> {
+    if !greeg_index::build::wants_symbols(&f.rel, f.flags.0) {
+        return None;
+    }
+    let (rel, lang, file_flags, file_id) = (f.rel.clone(), f.lang, f.flags, f.file_id);
+    let src = &f.source()?.bytes;
+    if src.len() as u64 > greeg_index::build::MAX_FILE {
+        return None;
+    }
+    let display = greeg_index::rel::display(&rel);
+    let ex = greeg_lang::sym::extract(lang, greeg_lang::sym::is_tsx(&display), src);
+    let mut out = Vec::new();
+    for s in &ex.symbols {
+        let sym_name = ex.name(s, src);
+        if !accept(sym_name) || want_kind.is_some_and(|wk| wk != s.kind) {
+            continue;
+        }
+        let (signature, doc) = signature_and_doc(None, src, s.start, s.flags, lang);
+        out.push(DefEntry {
+            file_module: false,
+            rel: rel.clone(),
+            line: s.line,
+            kind: s.kind,
+            name: sym_name.to_string(),
+            chain: symbol_chain(&ex, src, s),
+            signature,
+            doc,
+            flags: s.flags,
+            file_flags,
+            supers: vec![],
+            score: kind_weight(greeg_index::symtab::kind_code(s.kind))
+                * loc_w(file_flags, &rel, all),
+            reach: 0.6,
+            terms: None,
+            start: s.start,
+            end: s.end,
+            file_id,
+        });
+    }
+    Some(out)
+}
+
+/// One matching pass of [`scan_defs`] under `policy`.
+fn scan_defs_pass(
+    o: &Options,
+    name: &str,
+    want_kind: Option<DefKind>,
+    policy: crate::MatchingPolicy,
 ) -> Result<(Vec<DefEntry>, Rung, &'static str, usize)> {
     let mut so = o.clone();
     // hidden files hold no symbols: the verbs scan for --hidden
@@ -744,17 +812,87 @@ fn scan_defs(
     so.word = true;
     so.kinds = vec![HitKind::Def];
     so.mode = Mode::Content;
+    so.matching = policy;
     so.budget = 0;
     let mut r = scan(&so)?;
-    let idxs: Vec<usize> = (0..r.files.len().min(200)).collect();
+    let rung = r.rung.clone();
+    let fold_case = o.case_insensitive || (o.smart_case && !name.chars().any(|c| c.is_uppercase()));
+    let mut entries = Vec::new();
+    // files whose symbols answered, so their definition-rule hits are left out
+    let mut extracted: std::collections::HashSet<Vec<u8>> = Default::default();
+    // the extractor truncates names at a non-ASCII byte, so the rules answer for those
+    let rung_for_extraction = if name.is_ascii() {
+        &rung
+    } else {
+        &Rung::Ignored
+    };
+    match rung_for_extraction {
+        Rung::Exact if policy == crate::MatchingPolicy::Exact => {
+            // the symbol extractor knows names the rules do not: read every file holding the name
+            let mut fo = so.clone();
+            fo.kinds = Vec::new();
+            fo.mode = Mode::Files;
+            let accept = |n: &str| {
+                if fold_case {
+                    n.to_lowercase() == name.to_lowercase()
+                } else {
+                    n == name
+                }
+            };
+            // like `refine`, parse at most 200 files; the rules answer for the rest
+            for mut f in scan(&fo)?.files.into_iter().take(SCAN_DEF_PARSE_LIMIT) {
+                if let Some(found) = extracted_defs(&mut f, &accept, o.all, want_kind)
+                    && !found.is_empty()
+                {
+                    extracted.insert(f.rel.clone());
+                    entries.extend(found);
+                }
+            }
+        }
+        Rung::CaseInsensitive => {
+            let accept = |n: &str| n.to_lowercase() == name.to_lowercase();
+            extract_hit_files(
+                &mut r,
+                &accept,
+                o.all,
+                want_kind,
+                &mut extracted,
+                &mut entries,
+            );
+        }
+        Rung::SplitTokens(alts) | Rung::Fuzzy(alts) => {
+            let accept = |n: &str| alts.iter().any(|a| a == n);
+            extract_hit_files(
+                &mut r,
+                &accept,
+                o.all,
+                want_kind,
+                &mut extracted,
+                &mut entries,
+            );
+        }
+        Rung::Exact | Rung::NoWord | Rung::Ignored => {}
+    }
+    let relaxed_extraction = matches!(
+        rung_for_extraction,
+        Rung::CaseInsensitive | Rung::SplitTokens(_) | Rung::Fuzzy(_)
+    );
+    let idxs: Vec<usize> = (0..r.files.len())
+        .filter(|&i| !extracted.contains(&r.files[i].rel))
+        .take(200)
+        .collect();
     crate::refine(&mut r, &idxs);
     let source = if r.stats.source == "index" {
         "index (phase 1)"
     } else {
         "scan"
     };
-    let mut entries = Vec::new();
-    for f in &r.files {
+    for (i, f) in r.files.iter().enumerate() {
+        if extracted.contains(&f.rel) {
+            continue;
+        }
+        // past the parse limit on a relaxed rung, the query is not the source's spelling
+        let name_as_matched = relaxed_extraction && i >= SCAN_DEF_PARSE_LIMIT;
         for h in &f.hits {
             if h.kind != HitKind::Def {
                 continue;
@@ -784,7 +922,11 @@ fn scan_defs(
                 rel: f.rel.clone(),
                 line: h.line,
                 kind,
-                name: name.to_string(),
+                name: if name_as_matched {
+                    matched_word(h).unwrap_or_else(|| name.to_string())
+                } else {
+                    name.to_string()
+                },
                 chain,
                 signature: String::from_utf8_lossy(&h.display(r.opts.max_columns).0).to_string(),
                 doc: None,
@@ -800,7 +942,37 @@ fn scan_defs(
             });
         }
     }
-    Ok((entries, r.rung.clone(), source, r.stats.skipped_huge))
+    Ok((entries, rung, source, r.stats.skipped_huge))
+}
+
+/// The text of a hit's match, when it lies within the hit's line.
+fn matched_word(h: &crate::Hit) -> Option<String> {
+    let start = h.match_start.checked_sub(h.line_start)? as usize;
+    let end = (h.match_end.checked_sub(h.line_start)? as usize).min(h.raw.len());
+    let word = h.raw.get(start..end).filter(|w| !w.is_empty())?;
+    Some(String::from_utf8_lossy(word).into_owned())
+}
+
+/// Files of a scan that `def` parses with the symbol extractor, like `refine`.
+const SCAN_DEF_PARSE_LIMIT: usize = 200;
+
+/// Extract the files of a scan's hits, noting which ones the extractor answered for.
+fn extract_hit_files(
+    r: &mut ScanResult,
+    accept: &dyn Fn(&str) -> bool,
+    all: bool,
+    want_kind: Option<DefKind>,
+    extracted: &mut std::collections::HashSet<Vec<u8>>,
+    entries: &mut Vec<DefEntry>,
+) {
+    for f in r.files.iter_mut().take(SCAN_DEF_PARSE_LIMIT) {
+        if let Some(found) = extracted_defs(f, accept, all, want_kind)
+            && !found.is_empty()
+        {
+            extracted.insert(f.rel.clone());
+            entries.extend(found);
+        }
+    }
 }
 
 /// `greeg refs NAME`: a word-bounded search, classified, plus the fraction of
@@ -1119,6 +1291,23 @@ fn implementors_of(
     out
 }
 
+/// The enclosing symbols of `s`, outermost first.
+fn symbol_chain(
+    ex: &greeg_lang::sym::Extract,
+    src: &[u8],
+    s: &greeg_lang::sym::Symbol,
+) -> Vec<(DefKind, String)> {
+    let mut chain = Vec::new();
+    let mut cur = s.parent;
+    while let Some(c) = cur {
+        let cs = &ex.symbols[c as usize];
+        chain.push((cs.kind, ex.name(cs, src).to_string()));
+        cur = cs.parent;
+    }
+    chain.reverse();
+    chain
+}
+
 fn implementors_in(f: &mut crate::FileResult, name: &str, all: bool) -> Vec<DefEntry> {
     let (rel, lang, file_flags, file_id) = (f.rel.clone(), f.lang, f.flags, f.file_id);
     let Some(src) = f.source() else {
@@ -1136,14 +1325,7 @@ fn implementors_in(f: &mut crate::FileResult, name: &str, all: bool) -> Vec<DefE
         if !s.supers.iter().any(|&sp| text(sp) == name.as_bytes()) {
             continue;
         }
-        let mut chain = Vec::new();
-        let mut cur = s.parent;
-        while let Some(c) = cur {
-            let cs = &ex.symbols[c as usize];
-            chain.push((cs.kind, ex.name(cs, src).to_string()));
-            cur = cs.parent;
-        }
-        chain.reverse();
+        let chain = symbol_chain(&ex, src, s);
         let (signature, doc) = signature_and_doc(None, src, s.start, s.flags, lang);
         out.push(DefEntry {
             file_module: false,
