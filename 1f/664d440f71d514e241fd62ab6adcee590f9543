@@ -1,0 +1,31 @@
+crates/greeg-query/src/verbs.rs
+  s_d7d7d4dfb402f3::t_ba13c15ed15e72 731-733,738-804,815,818-879,887-889,935-954,1273-1289,1307
+crates/greeg/tests/known_gaps.rs
+  s_8180041d713083::t_594a0fab565701 2674-2778
+references/ARCHITECTURE.md
+  s_8180041d713083::t_3cbe8cad0e3310 758-762
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1f664d440f71d514e241fd62ab6adcee590f9543",
+  "prompts": {},
+  "sessions": {
+    "s_8180041d713083": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d4403b81-eecf-4cd1-ba5c-3ee2ccf0b034",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    },
+    "s_d7d7d4dfb402f3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "39561773-63cd-40d0-882e-8e29c0b619e8",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
