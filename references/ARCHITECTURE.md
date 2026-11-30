@@ -755,9 +755,11 @@ A file in a built-in language that fails to parse falls back to anchored
 regexes for that language. They find declarations (functions, classes, types)
 but not every name the grammar does: an enum variant or a field, for example,
 is missed. `def` answered by a scan (before the index exists, or with
-`--no-index`) matches definitions by regex too, and misses the same names. A
-runtime-loaded language has no such regexes, so its file that fails to parse
-gives no symbols; neither does a file whose language has no grammar: the
+`--no-index`) parses the files that hold the name with the same extractor as
+the index, so it finds the same variants and fields. Its regex definition
+rules remain only for files the index does not extract: no grammar, binary,
+minified, lockfile, flagged huge, or over 4 MiB. A runtime-loaded
+language has no such regexes, so its file that fails to parse gives no symbols; neither does a file whose language has no grammar: the
 symbol verbs find nothing in it, and `refs` lists its matches as `ident`.
 
 A parse stops, and the file falls back, after a budget of parser work: 20,000
