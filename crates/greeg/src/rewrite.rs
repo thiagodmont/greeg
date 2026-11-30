@@ -956,12 +956,6 @@ fn is_head(stage: &str) -> bool {
     }
 }
 
-/// Words the shell treats as syntax when they start a command.
-const RESERVED_WORDS: [&str; 16] = [
-    "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do",
-    "done", "function", "time", "!",
-];
-
 /// A redirection, command substitution or backtick outside single quotes
 /// (`>`, `<` and `&>` count only outside any quotes).
 fn has_shell_syntax(stage: &str) -> bool {
@@ -1015,7 +1009,6 @@ fn is_read_only_filter(stage: &str) -> bool {
     ]
     .contains(&name)
         || has_shell_syntax(stage)
-        || w.iter().any(|a| RESERVED_WORDS.contains(&a.as_str()))
     {
         return false;
     }
@@ -1407,6 +1400,8 @@ mod tests {
             "head -20 | cat",
             "tail -3",
             "grep -A 1 x | tr a b | nl",
+            "grep -v done",
+            "tr '!' x",
         ] {
             let cmd = format!("grep -rn a src | {stages}");
             let r = rewrite_full(&cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));

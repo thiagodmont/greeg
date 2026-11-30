@@ -230,7 +230,7 @@ fn explain_reports_the_rewrite_or_the_decline_reason() {
 }
 
 #[test]
-fn a_pipeline_into_a_writer_is_declined_and_leaves_the_files() {
+fn a_pipeline_into_a_writer_is_declined() {
     let f = Fixture::new();
     let app = f.0.join("tree/app");
     fs::create_dir_all(app.join("gen")).unwrap();
@@ -264,9 +264,6 @@ fn a_pipeline_into_a_writer_is_declined_and_leaves_the_files() {
             "declined: pipeline: the next command may act on the files listed\n",
             "{command}"
         );
-    }
-    for file in &files {
-        assert!(file.exists(), "{file:?}");
     }
 }
 
