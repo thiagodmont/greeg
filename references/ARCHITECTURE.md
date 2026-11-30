@@ -905,8 +905,9 @@ formats say the same about exit status, cuts, relaxed matches and freshness.
 
 A bare identifier is answered as a whole word. Matches inside *longer*
 identifiers stop competing for answer lines and collapse into one `related`
-line naming them with their file counts. If nothing matches the whole word,
-those near-misses become the answer instead.
+line naming them with their file counts. If nothing in the searched scope (its paths, globs and
+types) matches the whole word, those near-misses become the answer instead,
+even when a file outside the scope holds the word.
 
 ### Binary files
 
