@@ -161,6 +161,10 @@ such as Chinese or Japanese is undercounted.
 -e -j --no-ignore --hidden -u -uu --max-columns --max-filesize --json --sort path`.
 Cosmetic flags (`-N -H --color --no-heading --column --trim`) are accepted and
 ignored, because the output they ask for is the output greeg already gives.
+`-g`, `-t` and `-T` apply only to what is below a path named on the command
+line, never to the path itself, as in ripgrep: `-g '*.rs' Cargo.toml` searches
+`Cargo.toml`. In a rewritten `grep -r`, `--include`, `--exclude` and
+`--exclude-dir` apply to named files and directories too, as in grep.
 `-a`/`--text` and `-uuu` exit `2` rather than quietly answering without the
 binary files ripgrep would have searched. A NUL byte in a file's first 64 KiB
 skips it as binary; a later one ends its search at that line, and the output

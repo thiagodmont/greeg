@@ -64,6 +64,18 @@ fn file(rng: &mut Rng) -> Vec<u8> {
 const EXTS: &[&str] = &["rs", "py", "ts", "txt", "kt", "md"];
 const DIRS: &[&str] = &["", "src/", "src/a/", "lib/", "tests/", "docs/x/"];
 
+/// The ripgrep file type name for one of `EXTS`.
+fn type_of(ext: &str) -> &'static str {
+    match ext {
+        "rs" => "rust",
+        "py" => "py",
+        "ts" => "ts",
+        "txt" => "txt",
+        "kt" => "kotlin",
+        _ => "md",
+    }
+}
+
 fn rel(rng: &mut Rng, i: usize) -> String {
     format!("{}f{i}.{}", rng.pick(DIRS), rng.pick(EXTS))
 }
@@ -262,7 +274,21 @@ fn index_and_scan_find_the_same_matches() {
         }
         let corpus: Vec<Vec<u8>> = files.iter().map(|(_, b)| b.clone()).collect();
         for _ in 0..120 {
-            let q = query(&mut rng, &corpus);
+            let mut q = query(&mut rng, &corpus);
+            let named = rng.below(4) == 0;
+            if named {
+                // files named on the command line, with a type or glob filter
+                // that must not apply to them
+                let e = rng.pick(EXTS);
+                if rng.below(2) == 0 {
+                    q.extend(["-g".into(), format!("*.{e}")]);
+                } else {
+                    q.extend(["-t".into(), type_of(e).into()]);
+                }
+                for _ in 0..1 + rng.below(3) {
+                    q.push(files[rng.below(files.len())].0.clone());
+                }
+            }
             let index = t.greeg(&q, &["--fresh", "stat"]);
             let scan = t.greeg(&q, &["--no-index"]);
             let ctx = format!("seed {seed} {phase} {q:?}");
@@ -286,7 +312,8 @@ fn index_and_scan_find_the_same_matches() {
             if rg {
                 let r = Command::new("rg")
                     .args(&q)
-                    .args(["--json", "--no-config", "."])
+                    .args(["--json", "--no-config"])
+                    .args(if named { &[][..] } else { &["."][..] })
                     .current_dir(&t.root)
                     .output()
                     .unwrap();
