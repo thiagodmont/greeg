@@ -332,8 +332,12 @@ alone. A search piped into `head`, `head -N`, `head -n N`, `head -nN` or
 of the first ones found, and may cut greeg's closing summary; other `head`
 options (`-c`, a negative count, a file) leave the pipeline as it is. A
 `grep -rn` or `grep -rl` (also `egrep -r`, `fgrep -r`) piped into another
-reader (`| grep -v test`, `| sort`, `| wc -l`) gives it every match in grep's
-format, in path order; a binary file's warning goes to stderr. It is declined
+reader gives it every match in grep's format, in path order, but only when
+every later stage is a read-only filter: `grep`, `egrep` or `fgrep` (no `-r`, no
+file operand), `sort`, `uniq`, `wc`, `cut`, `head`, `tail`, `tr`, `nl` or `cat`
+(no operands), with no redirection or `-o`/`--output`. Every other pipeline
+(`| xargs rm`, `| tee`, `| while read ...`, `| sed`) is declined, because greeg's
+file list differs from grep's and the next command could act on it. A binary file's warning goes to stderr. A rewrite is declined
 whenever greeg's lines could differ from grep's, for example: no `-n`/`-l`,
 `--color=always`, `2>&1`, no path, a path greeg prints otherwise (`.`, `./x`,
 `x/.`, `x//y`), a lone path that is not a directory, or a `cd` before it that
