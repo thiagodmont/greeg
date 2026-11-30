@@ -728,8 +728,38 @@ pub fn def(
     Ok(res)
 }
 
+/// Refine every file of `r`, largest first from a shared queue, so a big file
+/// never starts last and no file is left with a placeholder kind.
+fn refine_all_largest_first(r: &mut ScanResult, threads: usize) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let t = Instant::now();
+    let mut order: Vec<usize> = (0..r.files.len())
+        .filter(|&i| !r.files[i].refined)
+        .collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(r.files[i].searched));
+    let slots: Vec<Mutex<&mut crate::FileResult>> = r.files.iter_mut().map(Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.clamp(1, order.len().max(1)) {
+            sc.spawn(|| {
+                while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut f = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+                    crate::refine_file(&mut f);
+                    // the hits keep their own text: free the source now, so
+                    // refining every file never holds them all at once
+                    f.src = None;
+                }
+            });
+        }
+    });
+    drop(slots);
+    r.stats.refine_ms += t.elapsed().as_secs_f64() * 1e3;
+}
+
 /// Definitions of `name` found by a scan's definition rules, unsorted, with
 /// the rung and source that answered, and the files over `--max-filesize`.
+/// Used by the scan fallback and by indexed `def` for skipped or huge files.
 fn scan_defs(
     o: &Options,
     name: &str,
@@ -746,8 +776,12 @@ fn scan_defs(
     so.mode = Mode::Content;
     so.budget = 0;
     let mut r = scan(&so)?;
-    let idxs: Vec<usize> = (0..r.files.len().min(200)).collect();
-    crate::refine(&mut r, &idxs);
+    let threads = if o.threads == 0 {
+        crate::default_threads()
+    } else {
+        o.threads
+    };
+    refine_all_largest_first(&mut r, threads);
     let source = if r.stats.source == "index" {
         "index (phase 1)"
     } else {
@@ -773,7 +807,11 @@ fn scan_defs(
                     h.match_end,
                 ),
             };
-            if let Some(wk) = want_kind
+            // a file that was never refined has no kinds to compare: keep its
+            // hits as `fn`. A refined file's hit without a definition still
+            // answers to the filter.
+            if f.refined
+                && let Some(wk) = want_kind
                 && wk != kind
             {
                 continue;
