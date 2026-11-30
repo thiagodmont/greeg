@@ -2671,3 +2671,52 @@ fn outline_honors_a_lowered_max_filesize_under_the_index_cap_in_both_backends() 
     }
     assert_eq!(seen[0], seen[1]);
 }
+
+#[test]
+fn a_scan_refines_every_file_so_a_kind_filter_keeps_all_definitions() {
+    let files: Vec<(String, &str)> = (0..250)
+        .map(|i| (format!("src/m{i:03}.rs"), "pub struct Dup;\n"))
+        .collect();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+    let f = Fixture::new(&refs);
+    f.indexed();
+    for o in [
+        f.run(&[
+            "def",
+            "Dup",
+            "--def-kind",
+            "struct",
+            "--budget",
+            "0",
+            "--json=greeg",
+        ]),
+        f.scan(&[
+            "def",
+            "Dup",
+            "--def-kind",
+            "struct",
+            "--budget",
+            "0",
+            "--json=greeg",
+        ]),
+    ] {
+        let defs = stdout(&o).matches(r#""type":"def""#).count();
+        assert_eq!(defs, 250, "{}", stdout(&o).lines().last().unwrap_or(""));
+    }
+}
+
+#[test]
+fn a_kind_filter_keeps_a_definition_in_a_file_that_is_never_refined() {
+    let f = Fixture::new(&[("src/m.min.js", "class Hidden {}\n")]);
+    let o = f.run(&[
+        "def",
+        "Hidden",
+        "--def-kind",
+        "struct",
+        "--budget",
+        "0",
+        "--no-index",
+    ]);
+    assert!(stdout(&o).contains("src/m.min.js"), "{}", stdout(&o));
+    assert_eq!(o.status.code(), Some(0));
+}
