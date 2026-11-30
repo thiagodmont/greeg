@@ -759,6 +759,7 @@ fn refine_all_largest_first(r: &mut ScanResult, threads: usize) {
 
 /// Definitions of `name` found by a scan's definition rules, unsorted, with
 /// the rung and source that answered, and the files over `--max-filesize`.
+/// Used by the scan fallback and by indexed `def` for skipped or huge files.
 fn scan_defs(
     o: &Options,
     name: &str,

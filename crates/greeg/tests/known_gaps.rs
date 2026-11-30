@@ -2720,3 +2720,78 @@ fn a_kind_filter_keeps_a_definition_in_a_file_that_is_never_refined() {
     assert!(stdout(&o).contains("src/m.min.js"), "{}", stdout(&o));
     assert_eq!(o.status.code(), Some(0));
 }
+
+/// `(path, line, kind)` of each `def` record, in output order.
+fn def_triples(o: &Output) -> Vec<(serde_json::Value, serde_json::Value, serde_json::Value)> {
+    json_records(o, "def")
+        .iter()
+        .map(|d| {
+            (
+                d["path"]["text"].clone(),
+                d["line"].clone(),
+                d["kind"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// A file one byte over the 4 MiB default holding `body` on its first lines,
+/// padded with blank lines so the index flags it huge.
+fn huge_file_fixture(path: &str, body: &[u8]) -> Fixture {
+    let mut bytes = body.to_vec();
+    bytes.resize((4 << 20) + 1, b'\n');
+    assert_eq!(bytes.len(), (4 << 20) + 1);
+    let f = Fixture::new(&[]);
+    w(&f.root.join(path), bytes);
+    f
+}
+
+#[test]
+fn indexed_def_kind_keeps_an_unrefined_hit_in_a_huge_file_as_in_a_scan() {
+    let f = huge_file_fixture("src/big.min.js", b"// padding\nclass HugeHidden {}\n");
+    f.indexed();
+    let mut args = vec!["def", "HugeHidden", "--def-kind", "struct", "--budget", "0"];
+    args.extend(RAISED);
+    let mut found = Vec::new();
+    for o in both(&f, &args) {
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        let defs = def_triples(&o);
+        assert_eq!(
+            defs,
+            [("src/big.min.js".into(), 2.into(), "fn".into())],
+            "{}",
+            stdout(&o)
+        );
+        found.push(defs);
+    }
+    assert_eq!(found[0], found[1]);
+}
+
+#[test]
+fn indexed_def_kind_filters_a_refined_huge_file_as_in_a_scan() {
+    let f = huge_file_fixture("huge.rs", b"// padding\npub struct HugeDup;\n");
+    f.indexed();
+    let mut args = vec!["def", "HugeDup", "--def-kind", "struct", "--budget", "0"];
+    args.extend(RAISED);
+    for o in both(&f, &args) {
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        assert_eq!(
+            def_triples(&o),
+            [("huge.rs".into(), 2.into(), "struct".into())],
+            "{}",
+            stdout(&o)
+        );
+    }
+}
+
+#[test]
+fn indexed_def_kind_drops_a_refined_huge_file_of_another_kind_as_in_a_scan() {
+    let f = huge_file_fixture("huge.rs", b"// padding\npub struct HugeDup;\n");
+    f.indexed();
+    let mut args = vec!["def", "HugeDup", "--def-kind", "enum", "--budget", "0"];
+    args.extend(RAISED);
+    for o in both(&f, &args) {
+        assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+        assert!(json_records(&o, "def").is_empty(), "{}", stdout(&o));
+    }
+}
