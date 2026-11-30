@@ -246,6 +246,13 @@ Cleanup touches only those names, at most 64 per publication.
    request's paths, globs, types and `--no-tests`-style flags, the same
    selection the symbol verbs apply before counting and ranking.
 
+   Globs and types never apply to a path named on the command line or to its
+   ancestors, only to the entries below it, because the walker never filters a
+   root; the index and the scan agree on that. A rewritten `grep -r` is the
+   exception (`Options::from_grep`): grep's `--include`, `--exclude` and
+   `--exclude-dir` apply to named files and directories, and the scan drops a
+   named root the globs exclude.
+
    The index holds only what a plain walk yields, but ripgrep lets a positive
    glob select a hidden or ignored file, and a type a hidden one. Such files
    are read from disk next to the candidates, listed by the `skipped` record.
