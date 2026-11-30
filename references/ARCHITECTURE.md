@@ -755,10 +755,24 @@ A file in a built-in language that fails to parse falls back to anchored
 regexes for that language. They find declarations (functions, classes, types)
 but not every name the grammar does: an enum variant or a field, for example,
 is missed. `def` answered by a scan (before the index exists, or with
-`--no-index`) parses the files that hold the name with the same extractor as
-the index, so it finds the same variants and fields. Its regex definition
-rules remain only for files the index does not extract: no grammar, binary,
-minified, lockfile, flagged huge, or over 4 MiB. A runtime-loaded
+`--no-index`) parses at most 200 of the files that hold the name with the
+same extractor as the index, so within those files it finds the same variants
+and fields. The scan's regex definition rules still answer in these cases:
+
+- files the index does not extract: no grammar, binary, minified, lockfile,
+  flagged huge, or over 4 MiB
+- files past the first 200 that hold the name; on a relaxed rung, their
+  entries take the name as the file spells it
+- parsed files where the extractor finds no symbol of that name
+- names with non-ASCII characters, which the extractor cuts at the first
+  non-ASCII byte
+- the without-word-boundary rung
+
+On the case-insensitive, split-token and fuzzy rungs, a parsed file where the
+extractor finds no accepted symbol keeps its regex hits, so a substring match
+is still reported.
+
+A runtime-loaded
 language has no such regexes, so its file that fails to parse gives no symbols; neither does a file whose language has no grammar: the
 symbol verbs find nothing in it, and `refs` lists its matches as `ident`.
 

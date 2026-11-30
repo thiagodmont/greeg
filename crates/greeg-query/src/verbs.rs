@@ -840,7 +840,7 @@ fn scan_defs_pass(
                 }
             };
             // like `refine`, parse at most 200 files; the rules answer for the rest
-            for mut f in scan(&fo)?.files.into_iter().take(200) {
+            for mut f in scan(&fo)?.files.into_iter().take(SCAN_DEF_PARSE_LIMIT) {
                 if let Some(found) = extracted_defs(&mut f, &accept, o.all, want_kind)
                     && !found.is_empty()
                 {
@@ -873,6 +873,10 @@ fn scan_defs_pass(
         }
         Rung::Exact | Rung::NoWord | Rung::Ignored => {}
     }
+    let relaxed_extraction = matches!(
+        rung_for_extraction,
+        Rung::CaseInsensitive | Rung::SplitTokens(_) | Rung::Fuzzy(_)
+    );
     let idxs: Vec<usize> = (0..r.files.len())
         .filter(|&i| !extracted.contains(&r.files[i].rel))
         .take(200)
@@ -883,10 +887,12 @@ fn scan_defs_pass(
     } else {
         "scan"
     };
-    for f in &r.files {
+    for (i, f) in r.files.iter().enumerate() {
         if extracted.contains(&f.rel) {
             continue;
         }
+        // past the parse limit on a relaxed rung, the query is not the source's spelling
+        let name_as_matched = relaxed_extraction && i >= SCAN_DEF_PARSE_LIMIT;
         for h in &f.hits {
             if h.kind != HitKind::Def {
                 continue;
@@ -916,7 +922,11 @@ fn scan_defs_pass(
                 rel: f.rel.clone(),
                 line: h.line,
                 kind,
-                name: name.to_string(),
+                name: if name_as_matched {
+                    matched_word(h).unwrap_or_else(|| name.to_string())
+                } else {
+                    name.to_string()
+                },
                 chain,
                 signature: String::from_utf8_lossy(&h.display(r.opts.max_columns).0).to_string(),
                 doc: None,
@@ -935,6 +945,17 @@ fn scan_defs_pass(
     Ok((entries, rung, source, r.stats.skipped_huge))
 }
 
+/// The text of a hit's match, when it lies within the hit's line.
+fn matched_word(h: &crate::Hit) -> Option<String> {
+    let start = h.match_start.checked_sub(h.line_start)? as usize;
+    let end = (h.match_end.checked_sub(h.line_start)? as usize).min(h.raw.len());
+    let word = h.raw.get(start..end).filter(|w| !w.is_empty())?;
+    Some(String::from_utf8_lossy(word).into_owned())
+}
+
+/// Files of a scan that `def` parses with the symbol extractor, like `refine`.
+const SCAN_DEF_PARSE_LIMIT: usize = 200;
+
 /// Extract the files of a scan's hits, noting which ones the extractor answered for.
 fn extract_hit_files(
     r: &mut ScanResult,
@@ -944,7 +965,7 @@ fn extract_hit_files(
     extracted: &mut std::collections::HashSet<Vec<u8>>,
     entries: &mut Vec<DefEntry>,
 ) {
-    for f in &mut r.files {
+    for f in r.files.iter_mut().take(SCAN_DEF_PARSE_LIMIT) {
         if let Some(found) = extracted_defs(f, accept, all, want_kind)
             && !found.is_empty()
         {

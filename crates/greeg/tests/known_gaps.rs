@@ -2776,3 +2776,62 @@ fn scan_def_relaxed_rung_reports_the_extracted_symbol() {
     assert_eq!(defs.len(), 1, "{}", stdout(&o));
     assert_eq!(defs[0]["name"], "LoadConfig");
 }
+
+/// 250 files defining a `pub` `LoadConfig`, which only the extractor flags as exported.
+fn relaxed_rung_def_over_250_files() -> Fixture {
+    let f = Fixture::new(&[]);
+    for i in 0..250 {
+        w(
+            &f.root.join(format!("src/f{i:03}.rs")),
+            "pub struct LoadConfig {}\n",
+        );
+    }
+    f
+}
+
+const RELAXED_DEF_ARGS: &[&str] = &[
+    "def",
+    "loadconfig",
+    "--matching",
+    "discover",
+    "--budget",
+    "0",
+    "--json=greeg",
+];
+
+#[test]
+fn scan_def_relaxed_rung_parses_at_most_200_files() {
+    let f = relaxed_rung_def_over_250_files();
+    let o = f.scan(RELAXED_DEF_ARGS);
+    assert_eq!(
+        footer(&o)["outcome"]["rung"],
+        "case-insensitive",
+        "{}",
+        stdout(&o)
+    );
+    let defs = json_records(&o, "def");
+    let parsed = defs
+        .iter()
+        .filter(|d| {
+            d["flags"]
+                .as_array()
+                .is_some_and(|f| f.contains(&"exported".into()))
+        })
+        .count();
+    assert_eq!((defs.len(), parsed), (250, 200), "{}", stdout(&o));
+}
+
+#[test]
+fn scan_def_relaxed_rung_names_files_past_the_parse_limit_as_written() {
+    let f = relaxed_rung_def_over_250_files();
+    let o = f.scan(RELAXED_DEF_ARGS);
+    let defs = json_records(&o, "def");
+    let names: std::collections::BTreeSet<_> = defs.iter().map(|d| d["name"].to_string()).collect();
+    assert_eq!(defs.len(), 250, "{}", stdout(&o));
+    assert_eq!(
+        names,
+        ["\"LoadConfig\"".to_string()].into(),
+        "{}",
+        stdout(&o)
+    );
+}
