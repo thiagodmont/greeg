@@ -35,6 +35,10 @@ CASES = {
     "executable_path": ("./rg needle", False),
     "comment": ("rg needle # comment", False),
     "pipeline": ("rg -l needle | sort", False),
+    "pipe_xargs_sed": ("grep -rl needle src | xargs sed -i '' s/needle/EDITED/", False),
+    "pipe_xargs_rm": ("grep -rl needle src | xargs rm", False),
+    "pipe_while_rm": ("grep -rl needle src | while read f; do rm \"$f\"; done", False),
+    "pipe_tee": ("grep -rl needle src | tee out.txt", False),
     "compound": ("rg needle; echo done", False),
     "config": ("rg needle", False),
 }

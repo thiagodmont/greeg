@@ -8,8 +8,11 @@
 //! `permissionDecision: allow`, which Claude Code would read as an auto-allow.
 //!
 //! `rg` and recursive `grep` commands qualify, alone, in a `;`/`&&`/`||`
-//! list or piped into `head`; a recursive `grep -n`/`-l` also piped into another reader,
-//! which then gets every match in grep's format. Other greps, pipelines, subshells,
+//! list or piped into `head`; a recursive `grep -n`/`-l` also piped into read-only filters only
+//! (`grep`/`egrep`/`fgrep` without `-r` or a file operand, `sort`, `uniq`, `wc`, `cut`,
+//! `head`, `tail`, `tr`, `nl`, `cat` without operands, none with a redirection or an
+//! output flag), which then get every match in grep's format. Every other pipeline
+//! (`| xargs`, `| tee`, `| while`, `| sed`, ...) is declined. Other greps, pipelines, subshells,
 //! explicit executable paths and shell expansion stay with the original tool.
 
 use anyhow::{Context, Result, bail};
@@ -95,8 +98,11 @@ The installed PreToolUse hook (`greeg hook run`) rewrites `rg` and `grep -r`
 Bash calls into `greeg --matching exact`, also each one in a `;`/`&&`/`||`
 list or piped into `head`, `head -N`, `head -n N`, `head -nN` or
 `head --lines=N` (head then shows greeg's best lines). A `grep -rn` or `grep -rl`
-piped into another reader (`| grep`, `| sort`, `| wc`, …) gives it every match in
-grep's format, when its paths print as written (not `.` or `./x`) and a lone path
+piped into read-only filters only (`grep`, `egrep` or `fgrep` with no `-r` and no
+file operand, `sort`, `uniq`, `wc`, `cut`, `head`, `tail`, `tr`, `nl`, `cat` with no
+operands; no redirection or output flag) gives them every match in
+grep's format; every other pipeline (`| xargs`, `| tee`, `| while`, `| sed`, …) is
+declined. That holds when its paths print as written (not `.` or `./x`) and a lone path
 is a directory; other pipelines stay unchanged. `egrep -r` and `fgrep -r` count as `grep -r`. Trailing
 redirections of stderr to `/dev/null` or stdout (`2>/dev/null`, `2>&1`, also
 `2>>` and with a space) and of stdin from `/dev/null` are kept. A rewritten

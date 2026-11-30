@@ -230,6 +230,44 @@ fn explain_reports_the_rewrite_or_the_decline_reason() {
 }
 
 #[test]
+fn a_pipeline_into_a_writer_is_declined() {
+    let f = Fixture::new();
+    let app = f.0.join("tree/app");
+    fs::create_dir_all(app.join("gen")).unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join(".gitignore"), "gen/\nsecret.env\n").unwrap();
+    let files = [
+        app.join("gen/out.txt"),
+        app.join("secret.env"),
+        app.join("src/a.txt"),
+    ];
+    for file in &files {
+        fs::write(file, "needle\n").unwrap();
+    }
+    let out = f.hook("claude", "grep -rl needle app | xargs rm", false);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    for command in [
+        "grep -rl needle app | xargs sed -i '' s/needle/EDITED/",
+        "grep -rl needle app | xargs rm",
+        "grep -rl needle app | while read f; do rm \"$f\"; done",
+        "grep -rl needle app | tee out.txt",
+    ] {
+        let out = f
+            .command(BIN)
+            .args(["hook", "explain", command])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{command}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "declined: pipeline: the next command may act on the files listed\n",
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn rewritten_queries_keep_exact_hits_and_misses_on_both_backends() {
     let f = Fixture::new();
     let build = f.command(BIN).args(["index", "--quiet"]).output().unwrap();

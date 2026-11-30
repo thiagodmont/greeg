@@ -956,6 +956,141 @@ fn is_head(stage: &str) -> bool {
     }
 }
 
+/// A redirection, command substitution or backtick outside single quotes
+/// (`>`, `<` and `&>` count only outside any quotes).
+fn has_shell_syntax(stage: &str) -> bool {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut prev = '\0';
+    for c in stage.chars() {
+        let hit = if escaped {
+            escaped = false;
+            false
+        } else if single {
+            single = c != '\'';
+            false
+        } else if c == '\\' {
+            escaped = true;
+            false
+        } else if c == '`' || (c == '(' && prev == '$') {
+            true
+        } else if double {
+            double = c != '"';
+            false
+        } else {
+            match c {
+                '\'' => single = true,
+                '"' => double = true,
+                _ => {}
+            }
+            c == '>' || c == '<'
+        };
+        if hit {
+            return true;
+        }
+        prev = c;
+    }
+    false
+}
+
+/// A stage after the pipe that only filters what it reads on stdin: one of
+/// a closed list of commands, with no redirection, no output file and no
+/// file to read (a recursive `grep`, or a file operand, would not read the
+/// piped lines).
+fn is_read_only_filter(stage: &str) -> bool {
+    let Ok(w) = shell_words(stage) else {
+        return false;
+    };
+    let Some((name, args)) = w.split_first() else {
+        return false;
+    };
+    let name = name.as_str();
+    if ![
+        "grep", "egrep", "fgrep", "sort", "uniq", "wc", "cut", "head", "tail", "tr", "nl", "cat",
+    ]
+    .contains(&name)
+        || has_shell_syntax(stage)
+    {
+        return false;
+    }
+    let mut operands = 0usize;
+    let mut pattern_flag = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        if a == "--" {
+            operands += args.by_ref().count();
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let key = long.split('=').next().unwrap_or("");
+            if key == "output" || (name == "sort" && is_prefix_of_writer(key)) {
+                return false;
+            }
+            let grep = ["grep", "egrep", "fgrep"].contains(&name);
+            if grep {
+                if ["recursive", "dereference-recursive"].contains(&key)
+                    || long == "directories=recurse"
+                {
+                    return false;
+                }
+                pattern_flag |= ["regexp", "file"].contains(&key);
+            }
+            continue;
+        }
+        let Some(group) = a.strip_prefix('-').filter(|g| !g.is_empty()) else {
+            operands += 1;
+            continue;
+        };
+        if a == "-o" || (name == "sort" && group.contains('o')) {
+            return false;
+        }
+        if ["grep", "egrep", "fgrep"].contains(&name) {
+            for (i, c) in group.char_indices() {
+                let rest = &group[i + c.len_utf8()..];
+                match c {
+                    'r' | 'R' => return false,
+                    'd' => {
+                        let arg = if rest.is_empty() {
+                            args.next()
+                        } else {
+                            Some(rest)
+                        };
+                        if arg == Some("recurse") {
+                            return false;
+                        }
+                        break;
+                    }
+                    'e' | 'f' => {
+                        pattern_flag = true;
+                        if rest.is_empty() {
+                            args.next();
+                        }
+                        break;
+                    }
+                    'A' | 'B' | 'C' | 'm' => {
+                        if rest.is_empty() {
+                            args.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match name {
+        "grep" | "egrep" | "fgrep" => operands == usize::from(!pattern_flag),
+        "cat" => operands == 0,
+        "uniq" => operands < 2,
+        _ => true,
+    }
+}
+
+/// A `sort` long option name that could abbreviate `--output` or
+/// `--compress-program`, which write files or run programs.
+fn is_prefix_of_writer(key: &str) -> bool {
+    !key.is_empty() && ("output".starts_with(key) || "compress-program".starts_with(key))
+}
+
 /// `seg` without the blanks around it (spaces and tabs, which the shell
 /// splits on; an escaped one belongs to the last word): (offset, body).
 pub(crate) fn trim_blanks(seg: &str) -> (usize, &str) {
@@ -1102,8 +1237,8 @@ pub struct Rewrite {
 /// list, becomes greeg; every other byte of the line is kept. Exit statuses
 /// agree (0 found, 1 not, 2 error), so the list's control flow is unchanged.
 /// A search piped into `head` keeps it (head shows greeg's best lines); a
-/// recursive grep piped into another reader gives it every match in grep's
-/// format. Other pipelines and compound syntax are declined: a consumer may
+/// recursive grep piped into a closed list of read-only filters gives them
+/// every match in grep's format. Other pipelines and compound syntax are declined: a consumer may
 /// expect the original tool's output.
 pub fn rewrite_full(cmd: &str) -> Result<Rewrite, String> {
     let segments = list_segments(cmd)?;
@@ -1127,8 +1262,18 @@ pub fn rewrite_full(cmd: &str) -> Result<Rewrite, String> {
                 p.piped = true;
                 p
             }),
-            _ => rewrite_words(search)
+            stages => rewrite_words(search)
                 .and_then(|p| into_reader(p, redirections))
+                .and_then(|p| {
+                    let readers_only = stages[1..]
+                        .iter()
+                        .all(|s| is_read_only_filter(&cmd[s.clone()]));
+                    if readers_only {
+                        Ok(p)
+                    } else {
+                        Err("the next command may act on the files listed".to_string())
+                    }
+                })
                 .inspect(|_| readers = true)
                 .map_err(|e| format!("pipeline: {e}")),
         }
@@ -1206,6 +1351,72 @@ pub fn rewrite_full(cmd: &str) -> Result<Rewrite, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ACT: &str = "pipeline: the next command may act on the files listed";
+
+    #[test]
+    fn a_pipeline_into_anything_but_a_read_only_filter_is_declined() {
+        for cmd in [
+            "grep -rl needle app | xargs sed -i '' s/needle/EDITED/",
+            "grep -rl needle app | xargs rm",
+            "grep -rl needle app | while read f; do rm \"$f\"; done",
+            "grep -rl needle app | tee out.txt",
+            "grep -rn a src | sed s/a/b/",
+            "grep -rn a src | awk '{print}'",
+            "grep -rn a src | perl -pe 1",
+            "grep -rn a src | python -c 1",
+            "grep -rn a src | sh",
+            "grep -rn a src | /usr/bin/sort",
+            "grep -rn a src | frobnicate",
+            "grep -rn a src | sort > out.txt",
+            "grep -rn a src | sort -o out.txt",
+            "grep -rn a src | sort --output=out.txt",
+            "grep -rn a src | wc -l < f",
+            "grep -rn a src | uniq in out",
+            "grep -rn a src | sort --compress-program=gzip",
+            "grep -rn a src | ! sort",
+            "grep -rn a src | grep -r x",
+            "grep -rn a src | grep -vr x",
+            "grep -rn a src | grep x other.txt",
+            "grep -rn a src | grep -e x other.txt",
+            "grep -rn a src | cat other.txt",
+            "grep -rn a src | grep -d recurse x",
+            "grep -rn a src | grep --directories=recurse x",
+        ] {
+            let err = rewrite_full(cmd).err();
+            assert_eq!(err.as_deref(), Some(ACT), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_pipeline_into_read_only_filters_is_rewritten_with_every_match() {
+        for stages in [
+            "grep foo",
+            "grep -v test | head",
+            "sort",
+            "sort | uniq -c",
+            "wc -l",
+            "cut -d: -f1",
+            "head -20 | cat",
+            "tail -3",
+            "grep -A 1 x | tr a b | nl",
+            "grep -v done",
+            "tr '!' x",
+        ] {
+            let cmd = format!("grep -rn a src | {stages}");
+            let r = rewrite_full(&cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            assert!(r.parts[0].piped, "{cmd}");
+            assert!(r.command.contains("--budget 0"), "{cmd}: {}", r.command);
+        }
+    }
+
+    #[test]
+    fn a_pipeline_from_rg_keeps_its_own_decline_reason() {
+        assert_eq!(
+            rewrite_full("rg needle | sort").err().as_deref(),
+            Some("pipeline: only grep -r's lines go to another reader")
+        );
+    }
 
     #[test]
     fn posix_expressions_become_the_rust_regex_that_matches_the_same_lines() {
