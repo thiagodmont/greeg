@@ -73,8 +73,8 @@ pub struct Outcome {
     pub rung: Rung,
     /// "index", "index (phase 1)" or "scan".
     pub source: &'static str,
-    /// The freshness check the index answer ran ("ttl", "stat", "fsevents",
-    /// "none"); empty for a scan, which reads the files themselves.
+    /// The freshness check the index answer ran ("stat", "fsevents", "none");
+    /// empty for a scan, which reads the files themselves.
     pub fresh: &'static str,
     /// Files changed since the index was published, read from disk instead.
     pub deferred: usize,
@@ -134,6 +134,11 @@ impl Outcome {
 
     pub fn complete(&self) -> bool {
         self.shown >= self.total
+    }
+
+    /// An index answer given without checking the tree (`--fresh none`).
+    pub fn unchecked(&self) -> bool {
+        self.fresh == "none"
     }
 
     /// What left results out: `bytes` or `budget` when the answer is

@@ -279,7 +279,7 @@ fn an_idle_index_drops_retired_entries_on_its_next_check() {
     build(&t.root, &t.dir, &opts()).unwrap();
     let previous = t.dir.join(gen_dir(read_manifest(&t.dir).unwrap().epoch));
     build(&t.root, &t.dir, &opts()).unwrap();
-    // the grace period, and the TTL stamp, are long past
+    // the grace period and the verification stamp are long past
     let mut m = read_manifest(&t.dir).unwrap();
     assert!(!m.retired.is_empty());
     for r in &mut m.retired {
@@ -328,8 +328,8 @@ fn phase_two_does_not_revive_an_abandoned_build() {
     assert!(Index::open(&t.dir).is_err());
 }
 
-/// Longer than the TTL, so only a stamp from before the change can make the
-/// next check run.
+/// How long the writer stalls after the change, so the next check can only
+/// find it if the publish did not vouch for it.
 const SLOW_PUBLISH: Duration = Duration::from_millis(150);
 
 fn added_by_next_check(t: &Tmp) -> bool {

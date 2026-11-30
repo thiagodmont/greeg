@@ -140,7 +140,7 @@ pub struct Manifest {
     /// before it was recorded: the FSEvents check then defers to the stat pass.
     #[serde(default)]
     pub fsevents_uuid: String,
-    /// Last time the index was verified fresh (unix ms), for the TTL.
+    /// Last time the index was verified fresh (unix ms).
     pub verified_unix_ms: u64,
     /// Number of delta segments currently applied.
     pub deltas: u32,

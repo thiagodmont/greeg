@@ -200,7 +200,7 @@ pub fn spawn_build_now(root: &Path, dir: &Path, refresh: bool) {
 }
 
 /// The detached step of an answer-first query (`greeg index --refresh`): run
-/// the freshness check without the TTL and publish the delta, or queue a full
+/// the freshness check and publish the delta, or queue a full
 /// build when the change set is past the inline threshold. One refresher at
 /// a time per index: the one that holds the `REFRESHING` marker.
 pub fn refresh_now(root: &Path, dir: &Path, threads: usize) -> Result<()> {
@@ -481,8 +481,8 @@ pub fn open_fresh_deferred(o: &Options, threads: usize) -> Result<Result<Opened,
 }
 
 /// The check to run again after another writer republished: the same mode,
-/// except that `Auto` must not trust the TTL stamp the other writer just wrote
-/// (its walk may predate the change this query saw).
+/// with `Auto` pinned to one method (the other writer's walk may predate the
+/// change this query saw).
 fn retry_mode(idx: &Index, mode: Fresh) -> Fresh {
     match mode {
         Fresh::Auto => fresh::explicit_mode(idx),
@@ -631,11 +631,7 @@ fn open_fresh_with(
     };
     let t_fresh = Instant::now();
     let stat_threads = threads.clamp(1, 4);
-    let mut fresh_method = if o.fresh == Fresh::None {
-        "none"
-    } else {
-        "ttl"
-    };
+    let mut fresh_method = "none";
     let mut fresh_changed = 0;
     let mut pending = None;
     let mut mode = o.fresh;
@@ -663,7 +659,7 @@ fn open_fresh_with(
         }
         if ch.is_empty() {
             if persist::allowed() {
-                let _ = fresh::apply(&idx, &o.root, &ch); // refresh TTL and event id
+                let _ = fresh::apply(&idx, &o.root, &ch); // refresh the stamp and event id
             }
             break;
         }

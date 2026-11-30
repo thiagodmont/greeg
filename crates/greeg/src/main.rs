@@ -754,7 +754,7 @@ fn run_index(
                     }
                 }
                 None => {
-                    report += "skipped (ttl or mode none)\n";
+                    report += "skipped (mode none)\n";
                     Ok(())
                 }
             }

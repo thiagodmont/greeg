@@ -1874,8 +1874,7 @@ fn combined_source(read: &[(&'static str, &'static str)]) -> (&'static str, &'st
     }
     let strength = |m: &str| match m {
         "none" => 0,
-        "ttl" => 1,
-        _ => 2,
+        _ => 1,
     };
     let fresh = read
         .iter()

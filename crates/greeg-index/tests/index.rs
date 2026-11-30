@@ -778,6 +778,28 @@ fn a_stamp_from_the_future_is_not_trusted() {
     assert_eq!(ch.added.len(), 1);
 }
 
+/// A check never trusts an earlier one: an edit made right after a check that
+/// refreshed the stamp is reported by the next check, with no wait between.
+#[test]
+fn an_edit_right_after_a_refreshed_stamp_is_found_by_the_next_check() {
+    use std::io::Write;
+    let t = tree();
+    build(&t.root, &t.dir, &opts()).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Auto, 2).expect("an Auto check ran");
+    assert!(ch.is_empty());
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(t.root.join("src/main.rs"))
+        .unwrap()
+        .write_all(b"// edited\n")
+        .unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Auto, 2).expect("an Auto check ran");
+    assert_eq!(ch.modified.len(), 1);
+}
+
 /// A query with nothing to publish never waits on a writer: with the writer
 /// lock held (a build publishing), refreshing the verification stamp is
 /// skipped at once and left to a later check.

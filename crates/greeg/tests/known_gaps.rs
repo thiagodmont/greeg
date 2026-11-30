@@ -14,9 +14,6 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_greeg");
 static N: AtomicU32 = AtomicU32::new(0);
 
-/// Longer than the freshness reuse window, so the next query checks the tree.
-const PAST_FRESHNESS_WINDOW: Duration = Duration::from_millis(300);
-
 struct Fixture {
     base: PathBuf,
     root: PathBuf,
@@ -119,7 +116,6 @@ impl Fixture {
             .output()
             .expect("build index");
         assert!(o.status.success(), "index: {o:?}");
-        std::thread::sleep(PAST_FRESHNESS_WINDOW);
         self
     }
 }
@@ -314,7 +310,6 @@ fn a_filtered_first_request_does_not_narrow_the_index() {
         assert!(Instant::now() < deadline, "the queued build did not finish");
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let args = ["-l", "needle", "--budget", "0", "--sort", "path", "--stats"];
     let later = f.run(&args);
     assert_eq!(stdout(&later), "a.rs\nb.py\n", "{later:?}");
@@ -1030,7 +1025,6 @@ fn requests_that_select_skipped_files_answer_like_a_scan() {
     // refresh is pending, then from the published delta
     w(&f.root.join(".added.rs"), "fn addedneedle() {}\n");
     w(&f.root.join("added.log"), "addedneedle\n");
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     assert_matches_scan(&f, &[".added.rs", "added.log"]);
     std::thread::sleep(Duration::from_secs(1));
     assert_matches_scan(&f, &[".added.rs", "added.log"]);
@@ -1094,14 +1088,12 @@ fn a_symlink_replacing_an_indexed_file_is_not_followed() {
     w(&outside, "symlinkneedle\n");
     fs::remove_file(f.root.join("a.txt")).unwrap();
     std::os::unix::fs::symlink(&outside, f.root.join("a.txt")).unwrap();
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let args = ["--fresh", "stat", "--budget", "0", "symlinkneedle"];
     assert_eq!(f.scan(&args).status.code(), Some(1));
     let o = f.run(&args);
     assert_eq!((o.status.code(), stdout(&o)), (Some(1), String::new()));
     // a symlink added after the build is not indexed either
     std::os::unix::fs::symlink(&outside, f.root.join("added.txt")).unwrap();
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&args);
     assert_eq!((o.status.code(), stdout(&o)), (Some(1), String::new()));
 }
@@ -1116,7 +1108,6 @@ fn a_fifo_replacing_an_indexed_file_does_not_block_the_search() {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: a valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let mut child = f
         .command()
         .args([
@@ -1153,7 +1144,6 @@ fn a_symlinked_ancestor_directory_is_not_followed() {
     w(&outside.join("a.rs"), "fn ancestorneedle() {}\n");
     fs::remove_dir_all(f.root.join("src")).unwrap();
     std::os::unix::fs::symlink(&outside, f.root.join("src")).unwrap();
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     for args in [
         &["--fresh", "stat", "--budget", "0", "ancestorneedle"][..],
         &["--fresh", "stat", "def", "ancestorneedle"],
@@ -1234,7 +1224,6 @@ fn a_same_size_edit_with_restored_mtime_is_visible() {
         .unwrap()
         .set_modified(mtime)
         .unwrap();
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--budget", "0", "bravo_unique"]);
     assert_eq!(
         (o.status.code(), stdout(&o)),
@@ -1259,7 +1248,6 @@ fn an_atomic_replace_with_the_same_size_and_mtime_is_visible() {
         .set_modified(mtime)
         .unwrap();
     fs::rename(&tmp, &path).unwrap();
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--budget", "0", "bravo_unique"]);
     assert_eq!(
         (o.status.code(), stdout(&o)),
@@ -1272,7 +1260,6 @@ fn git_info_exclude_changes_the_indexed_file_set() {
     let f = Fixture::with_filler(&[("a.txt", "excludedneedle\n"), ("b.txt", "globalneedle\n")]);
     f.indexed();
     let search = |pattern: &str| {
-        std::thread::sleep(PAST_FRESHNESS_WINDOW);
         let args = ["--fresh", "stat", "--budget", "0", pattern];
         let (o, scanned) = (f.run(&args), f.scan(&args));
         assert_eq!(o.status.code(), scanned.status.code(), "{pattern}: {o:?}");
@@ -1305,7 +1292,6 @@ fn a_resolver_config_edit_is_not_answered_from_stale_edges() {
     ]);
     f.indexed();
     w(&f.root.join("tsconfig.json"), tsconfig("new.ts"));
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--json=greeg", "map", "."]);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let imported_by = |file: &str| {
@@ -1332,7 +1318,6 @@ fn graph_verbs_wait_for_a_short_rebuild() {
     // an ignore-input change needs a rebuild; this tree's is well under the
     // wait, so the answer must come from the new index, not exit 2
     w(&f.root.join(".git/info/exclude"), "b.rs\n");
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "map", "."]);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let out = stdout(&o);
@@ -1377,7 +1362,6 @@ fn a_tsconfig_extends_target_outside_the_tree_invalidates_the_graph() {
         &f.root.join("node_modules/@cfg/base/tsconfig.json"),
         base("new.ts"),
     );
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--json=greeg", "map", "."]);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert_eq!(
@@ -1407,7 +1391,6 @@ fn adding_an_extra_language_does_not_reuse_symbols_from_another_grammar() {
         &f.base.join("home/.config/greeg/lang/foo/spec.toml"),
         "name = \"foo\"\nextensions = [\"foo\"]\n",
     );
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "-l", "alpha"]);
     assert_eq!(stdout(&o), "a.foo\n", "{o:?}");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1442,7 +1425,6 @@ fn a_graph_discloses_files_added_since_it_was_built() {
     let o = f.run(&["--fresh", "stat", "--json=greeg", "map", "."]);
     assert_eq!(changes(&o), Some(serde_json::json!(0)), "{o:?}");
     w(&f.root.join("helpers.py"), "def help():\n    pass\n");
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--json=greeg", "map", "."]);
     assert_eq!(changes(&o), Some(serde_json::json!(0)), "{o:?}");
     let helpers = map(&o)
@@ -1454,7 +1436,6 @@ fn a_graph_discloses_files_added_since_it_was_built() {
         &f.root.join("app/Extra.kt"),
         "package app\n\nfun extra() {}\n",
     );
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     let o = f.run(&["--fresh", "stat", "--json=greeg", "map", "."]);
     assert_eq!(changes(&o), Some(serde_json::json!(1)), "{o:?}");
     let text = stdout(&f.run(&["--fresh", "stat", "map", "."]));
@@ -1720,7 +1701,6 @@ fn index_files_are_private_under_a_permissive_umask() {
     c.args(["index", "--quiet", "--index-dir"]).arg(&f.index);
     assert!(permissive(c).status.success());
     // an edit publishes a delta segment in its own directory
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     w(&f.root.join("a.rs"), "fn needle() { edited(); }\n");
     let mut c = f.command();
     c.args(["--fresh", "stat", "--no-session", "--index-dir"])
@@ -1861,7 +1841,6 @@ fn no_persist_leaves_every_owned_directory_unchanged() {
     w(&f.root.join("b.rs"), "fn checked() { corruptword(); }\n");
     let o = f.command().args(["index", "--quiet"]).output().unwrap();
     assert!(o.status.success(), "{o:?}");
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     assert!(mutate(&f, "words.", b"corruptword") > 0);
     let before = settled();
     for args in [
@@ -2075,7 +2054,6 @@ fn greeg_directories_inside_the_root_are_left_out() {
         };
         let o = run(&["index", "--quiet"]);
         assert!(o.status.success(), "{what}: {o:?}");
-        std::thread::sleep(PAST_FRESHNESS_WINDOW);
         let o = run(&["index", "--check"]);
         let text = format!("{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr));
         assert!(
@@ -2107,7 +2085,6 @@ fn an_index_holding_greeg_directories_is_rebuilt() {
     let f = Fixture::with_filler(&[("a.rs", "fn needle() {}\n"), ("idx/old.txt", "needle\n")]);
     let o = f.run(&["index", "--quiet"]);
     assert!(o.status.success(), "{o:?}");
-    std::thread::sleep(PAST_FRESHNESS_WINDOW);
     // the same index, with idx/ now greeg's own
     let o = f
         .command()

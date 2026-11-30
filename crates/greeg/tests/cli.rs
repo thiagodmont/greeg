@@ -1418,8 +1418,6 @@ fn a_build_killed_partway_never_changes_an_answer() {
     };
     for (round, delay_ms) in [0u64, 2, 5, 10, 20, 40, 80, 160].into_iter().enumerate() {
         w(&f.root.join(format!("new/n{round}.rs")), "// needle 3\n");
-        // past the 100 ms in which a verified index is trusted unchecked
-        std::thread::sleep(std::time::Duration::from_millis(150));
         let mut build = greeg()
             .args(["index", "--quiet", "--no-session", "--index-dir"])
             .arg(&f.index)
@@ -4540,8 +4538,6 @@ fn hidden_searches_use_the_index_and_match_a_scan() {
     w(&f.root.join(".github/new.txt"), "needle\n");
     fs::remove_file(f.root.join(".github/.nested/.deeper/x.txt")).unwrap();
     w(&f.root.join(".newdir/y.txt"), "needle\n");
-    // past the 100 ms within which a just verified index is trusted
-    std::thread::sleep(std::time::Duration::from_millis(150));
     compare(&f, "edited");
 }
 
@@ -5403,5 +5399,148 @@ fn a_search_hint_keeps_the_dependency_note_when_every_file_has_a_grammar() {
     let f = fixture();
     for (out, _) in both_backends(&f, &["reads", "-g", "*.rs"]) {
         assert!(out.contains("a dependency or generated code?"), "{out}");
+    }
+}
+
+/// 50 small files, indexed.
+fn fifty_files() -> Fixture {
+    let f = empty_fixture();
+    for i in 0..50 {
+        w(
+            &f.root.join(format!("src/m{i:02}.rs")),
+            &format!("pub fn base_{i}() -> u32 {{\n    {i}\n}}\n"),
+        );
+    }
+    f.indexed();
+    f
+}
+
+/// The `fresh` value of an answer's `--json=greeg` footer.
+fn fresh_of(f: &Fixture, args: &[&str]) -> String {
+    let mut a = args.to_vec();
+    a.push("--json=greeg");
+    let out = f.out(&a);
+    let records = json_lines(&out);
+    records.last().unwrap()["data"]["outcome"]["fresh"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn assert_checked(f: &Fixture, args: &[&str]) {
+    let fresh = fresh_of(f, args);
+    assert!(
+        matches!(fresh.as_str(), "stat" | "fsevents"),
+        "{args:?} fresh: {fresh}"
+    );
+}
+
+/// A second query sees an edit made right after the first, with no wait.
+#[test]
+fn an_edit_between_two_searches_is_seen() {
+    use std::io::Write;
+    let f = fifty_files();
+    let first = f.run(&["-l", "base_3"]);
+    assert_eq!(first.status.code(), Some(0));
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(f.root.join("src/m03.rs"))
+        .unwrap()
+        .write_all(b"pub fn new_fn() {}\n")
+        .unwrap();
+    let o = f.run(&["-l", "new_fn"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("src/m03.rs"));
+    assert_checked(&f, &["new_fn"]);
+
+    w(&f.root.join("src/created.rs"), "pub fn created_fn() {}\n");
+    let o = f.run(&["-l", "created_fn"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("src/created.rs"));
+    assert_checked(&f, &["created_fn"]);
+
+    fs::OpenOptions::new()
+        .append(true)
+        .open(f.root.join("src/m07.rs"))
+        .unwrap()
+        .write_all(b"pub fn defined_fn() {}\n")
+        .unwrap();
+    let o = f.run(&["def", "defined_fn"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("src/m07.rs"));
+    // `def` reads the files itself while the delta of the earlier edits is
+    // still being published, so its answer may be a scan with no check
+    let fresh = fresh_of(&f, &["def", "defined_fn"]);
+    assert!(
+        matches!(fresh.as_str(), "" | "stat" | "fsevents"),
+        "{fresh}"
+    );
+}
+
+/// Another process querying in a loop does not make a query stale.
+#[test]
+fn a_process_querying_in_a_loop_does_not_make_another_stale() {
+    use std::io::Write;
+    let f = fifty_files();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _looper = KillOnDrop(
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "while :; do {BIN} -l base_1 --no-session --index-dir '{}' >/dev/null 2>&1; done",
+                f.index.display()
+            ))
+            .current_dir(&f.root)
+            .env("GREEG_STATS", "0")
+            .env("GREEG_CONFIG_DIR", "/dev/null/greeg-config")
+            .spawn()
+            .unwrap(),
+    );
+    for round in 0..20 {
+        let token = format!("loop_token_{round}");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(f.root.join("src/m05.rs"))
+            .unwrap()
+            .write_all(format!("// {token}\n").as_bytes())
+            .unwrap();
+        let o = f.run(&["-l", &token]);
+        assert_eq!(o.status.code(), Some(0), "round {round}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("src/m05.rs"),
+            "round {round}"
+        );
+    }
+    assert_checked(&f, &["loop_token_19"]);
+}
+
+/// `--fresh none` answers from the index unchecked, so its footer says the
+/// answer is not complete; a scan reads the files and stays complete.
+#[test]
+fn an_unchecked_index_answer_is_not_complete() {
+    let f = outcome_fixture();
+    for args in [
+        &["target", "--budget", "0"][..],
+        &["def", "target", "--budget", "0"][..],
+    ] {
+        let footer_of = |extra: &[&str]| {
+            let mut a = args.to_vec();
+            a.extend_from_slice(extra);
+            a.push("--json=greeg");
+            json_lines(&f.out(&a)).last().unwrap()["data"]["outcome"].clone()
+        };
+        let oc = footer_of(&["--fresh", "none"]);
+        assert_eq!(oc["complete"], false, "{args:?} {oc}");
+        assert_eq!(oc["fresh"], "none", "{args:?}");
+        assert!(oc["truncated_by"].is_null(), "{args:?} {oc}");
+        let scan = footer_of(&["--no-index"]);
+        assert_eq!(scan["complete"], true, "{args:?} {scan}");
     }
 }

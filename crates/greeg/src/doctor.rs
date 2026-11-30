@@ -157,7 +157,7 @@ pub fn run(c: &Common) -> Result<()> {
             };
             writeln!(
                 w,
-                "freshness auto → {} ({} files{}; TTL 100 ms; last check {})",
+                "freshness auto → {} ({} files{}; last check {})",
                 mode,
                 fmt_n(m.files as usize),
                 if cfg!(target_os = "macos") {

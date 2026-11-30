@@ -189,6 +189,11 @@ through 0.10, was removed in 0.12.1 and exits 2. See
 `--no-persist` (write nothing to disk: no index build or refresh, session or
 statistic; also `GREEG_NO_PERSIST=1`)
 
+`--fresh auto` (the default) checks the tree on every query. `--fresh none` is
+the one unchecked mode: it answers from the index as it stands, the footer
+says `index not checked for changes`, and `--json=greeg` reports
+`complete: false`.
+
 **Languages with full syntax support**: Python, TypeScript/TSX, JavaScript,
 Rust, Kotlin. A file in any other language is searched, ranked and budgeted
 as text: its hits carry no kind (`ident` in JSON) and no enclosing symbol, and
