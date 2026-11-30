@@ -57,6 +57,8 @@ pub struct DefResult {
     pub suggestions: Vec<String>,
     /// Selected files over `--max-filesize` that no definition rule read.
     pub skipped_huge: usize,
+    /// Selected files that no definition rule could read.
+    pub skipped_unreadable: usize,
 }
 
 /// The live, selected files the index flagged `HUGE` (it holds no symbols for
@@ -614,8 +616,9 @@ pub fn def(
             so.use_index = false;
             so.matching = crate::MatchingPolicy::Exact;
             if !so.paths.is_empty() {
-                let (found, _, _, huge) = scan_defs(&so, name, want_kind)?;
-                res.skipped_huge += huge;
+                let (found, _, _, skipped) = scan_defs(&so, name, want_kind)?;
+                res.skipped_huge += skipped.huge;
+                res.skipped_unreadable += skipped.unreadable;
                 res.total += found.len();
                 entries.extend(found);
             }
@@ -706,8 +709,9 @@ pub fn def(
         return Ok(res);
     }
     // scan fallback: definition hits by regex
-    let (mut entries, rung, source, huge) = scan_defs(o, name, want_kind)?;
-    res.skipped_huge = huge;
+    let (mut entries, rung, source, skipped) = scan_defs(o, name, want_kind)?;
+    res.skipped_huge = skipped.huge;
+    res.skipped_unreadable = skipped.unreadable;
     res.source = source;
     res.rung = rung;
     res.total = entries.len();
@@ -757,14 +761,22 @@ fn refine_all_largest_first(r: &mut ScanResult, threads: usize) {
     r.stats.refine_ms += t.elapsed().as_secs_f64() * 1e3;
 }
 
+/// Files a scan did not read.
+struct Skipped {
+    /// Over `--max-filesize`.
+    huge: usize,
+    /// Could not be opened or read, or lie in a directory that could not be listed.
+    unreadable: usize,
+}
+
 /// Definitions of `name` found by a scan's definition rules, unsorted, with
-/// the rung and source that answered, and the files over `--max-filesize`.
+/// the rung and source that answered, and the files it did not read.
 /// Used by the scan fallback and by indexed `def` for skipped or huge files.
 fn scan_defs(
     o: &Options,
     name: &str,
     want_kind: Option<DefKind>,
-) -> Result<(Vec<DefEntry>, Rung, &'static str, usize)> {
+) -> Result<(Vec<DefEntry>, Rung, &'static str, Skipped)> {
     let mut so = o.clone();
     // hidden files hold no symbols: the verbs scan for --hidden
     so.use_index &= !o.hidden;
@@ -838,7 +850,11 @@ fn scan_defs(
             });
         }
     }
-    Ok((entries, r.rung.clone(), source, r.stats.skipped_huge))
+    let skipped = Skipped {
+        huge: r.stats.skipped_huge,
+        unreadable: r.stats.unreadable.len(),
+    };
+    Ok((entries, r.rung.clone(), source, skipped))
 }
 
 /// `greeg refs NAME`: a word-bounded search, classified, plus the fraction of
@@ -1117,6 +1133,8 @@ pub struct ImplsResult {
     pub elapsed_ms: f64,
     /// Files over `--max-filesize` that the type-position scan did not read.
     pub skipped_huge: usize,
+    /// Files the type-position scan could not read.
+    pub skipped_unreadable: usize,
 }
 
 /// Definitions whose parsed supertypes include `name`, read from the files
@@ -1356,8 +1374,10 @@ pub fn impls(o: &Options, name: &str) -> Result<ImplsResult> {
     };
     let mut extras = Vec::new();
     let mut skipped_huge = 0;
+    let mut skipped_unreadable = 0;
     if let Some(mut r) = scanned {
         skipped_huge = r.stats.skipped_huge;
+        skipped_unreadable = r.stats.unreadable.len();
         if source == "scan" {
             direct = implementors_of(&mut r.files, name, o.all, threads);
             direct_total = direct.len();
@@ -1440,6 +1460,7 @@ pub fn impls(o: &Options, name: &str) -> Result<ImplsResult> {
         fresh,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         skipped_huge,
+        skipped_unreadable,
     })
 }
 

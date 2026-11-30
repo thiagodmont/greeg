@@ -84,6 +84,9 @@ pub struct Outcome {
     pub no_grammar: Option<NoGrammar>,
     /// Files over `--max-filesize` that were not read.
     pub skipped_huge: usize,
+    /// Files that could not be opened or read, and directories that could
+    /// not be listed: the answer lacks what they hold.
+    pub skipped_unreadable: usize,
     /// A fixed limit, not the budget, left names out of the answer; it
     /// leaves `complete()` alone and shows as `truncated_by: "cap"`.
     pub capped: Option<&'static str>,
@@ -111,6 +114,7 @@ impl Outcome {
             byte_cut: false,
             no_grammar: None,
             skipped_huge: r.stats.skipped_huge,
+            skipped_unreadable: r.stats.unreadable.len(),
             capped: None,
         }
     }
@@ -124,6 +128,14 @@ impl Outcome {
     pub fn with_skipped_huge(self, skipped_huge: usize) -> Outcome {
         Outcome {
             skipped_huge,
+            ..self
+        }
+    }
+
+    /// The same outcome, counting the paths that could not be read.
+    pub fn with_skipped_unreadable(self, skipped_unreadable: usize) -> Outcome {
+        Outcome {
+            skipped_unreadable,
             ..self
         }
     }
@@ -151,8 +163,15 @@ impl Outcome {
         }
     }
 
+    /// 2 when a path could not be read, as ripgrep and grep exit.
     pub fn exit_code(&self) -> i32 {
-        if self.total > 0 && self.exact() { 0 } else { 1 }
+        if self.skipped_unreadable > 0 {
+            2
+        } else if self.total > 0 && self.exact() {
+            0
+        } else {
+            1
+        }
     }
 }
 
@@ -171,8 +190,21 @@ mod tests {
             byte_cut: false,
             no_grammar: None,
             skipped_huge: 0,
+            skipped_unreadable: 0,
             capped: None,
         }
+    }
+
+    #[test]
+    fn an_unreadable_path_exits_2_even_with_hits() {
+        let o = outcome(3, Rung::Exact).with_skipped_unreadable(1);
+        assert_eq!(o.exit_code(), 2);
+        assert_eq!(
+            outcome(0, Rung::Exact)
+                .with_skipped_unreadable(1)
+                .exit_code(),
+            2
+        );
     }
 
     #[test]
@@ -244,6 +276,32 @@ mod tests {
         assert_eq!(Outcome::of_search(&r, 0).skipped_huge, 2);
         assert_eq!(
             Outcome::of_search(&r, 0).with_skipped_huge(5).skipped_huge,
+            5
+        );
+    }
+
+    #[test]
+    fn of_search_copies_the_skipped_unreadable_count() {
+        let r = ScanResult {
+            opts: crate::Options::default(),
+            files: Vec::new(),
+            stats: crate::Stats {
+                unreadable: vec![
+                    crate::Unreadable::new(b"a", "Permission denied (os error 13)"),
+                    crate::Unreadable::new(b"b", "Permission denied (os error 13)"),
+                ],
+                ..Default::default()
+            },
+            rung: Rung::Exact,
+            ignored_only: None,
+            ignored_partial: false,
+            related_index: Vec::new(),
+        };
+        assert_eq!(Outcome::of_search(&r, 0).skipped_unreadable, 2);
+        assert_eq!(
+            Outcome::of_search(&r, 0)
+                .with_skipped_unreadable(5)
+                .skipped_unreadable,
             5
         );
     }

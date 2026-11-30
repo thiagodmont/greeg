@@ -75,6 +75,8 @@ pub struct Footer {
     /// Files searched only up to a NUL past their first 64 KiB.
     pub binary_tails: usize,
     pub skipped_huge: usize,
+    /// Files that could not be read and directories that could not be listed.
+    pub skipped_unreadable: usize,
     pub rung: Rung,
     pub ignored_only: Option<(usize, usize)>,
     /// `ignored_only` is a lower bound (rung 5 stopped at its bound).
@@ -481,6 +483,7 @@ pub fn shape_within(r: &mut ScanResult, budget: usize) -> Report {
         skipped_binary: r.stats.skipped_binary,
         binary_tails: r.stats.binary_tails,
         skipped_huge: r.stats.skipped_huge,
+        skipped_unreadable: r.stats.unreadable.len(),
         rung: r.rung.clone(),
         ignored_only: r.ignored_only,
         ignored_partial: r.ignored_partial,

@@ -861,8 +861,8 @@ it:
   is whole, and anything more would be 5 tokens that change nothing about what
   you do next.
 * Everything else is accounted for: `shown/total hits · shown/total files`,
-  `N files demoted (hits)`, `skipped N binary, N binary tails, N huge` (each
-  only when non-zero), `matched <rung>` when the ladder relaxed the query,
+  `N files demoted (hits)`, `skipped N binary, N binary tails, N huge, N
+  unreadable` (each only when non-zero), `matched <rung>` when the ladder relaxed the query,
   `index not checked for changes` when the index answered under
   `--fresh none`, and `~N tokens`.
 * `next:` suggests flags only, never a different pattern.
@@ -870,12 +870,23 @@ it:
 Symbol verbs, `outline` and `map` end the same way, with one outcome line
 before `next:`. It names what the budget cut (`3/23 definitions`, `4/14
 directories · 5/378 files`), a relaxed match, an unchecked index, files
-skipped for exceeding `--max-filesize` (`skipped 1 huge file`), names a
+skipped for exceeding `--max-filesize` (`skipped 1 huge file`), files
+and directories that could not be read (`skipped 2 unreadable`), names a
 fixed limit left out (`called by: first 12 callers, 12 names each`), and how
 to see the rest (`raise --budget`). A complete, exact, checked answer has no
 outcome line. Inside the answer, a cut group ends with `+N more` where its
 rows stop. `show` states a clipped body inside it (`… N more lines to L`),
 and its outcome line only reports an unchecked index.
+
+Unreadable paths are recorded where they fail: `process_file` notes a file
+whose open or read fails, and each walk closure notes a directory it cannot
+list, both in `StatsAcc`, which `finish_acc` turns into `Stats::unreadable`
+(a path that vanished is left out). `Outcome` and the footers count them, and
+`Outcome::exit_code` returns 2. The CLI names the first 20 on stderr in path
+order before it exits, unless `--no-messages` is given. Running out of
+descriptors or memory (`EMFILE`, `ENFILE`, `ENOMEM`, the test the index build
+uses) is fatal: an open is retried once, then the query fails with an error
+naming the resource, since an answer without those files would be wrong.
 
 A verb's answer fits its budget in the format it is written: text, or
 JSON by its own size. Each verb has a row allowance (rows, lines or body

@@ -93,12 +93,12 @@ Every footer has `outcome`:
 
 | Field | Meaning |
 |---|---|
-| `exit` | the exit status of the run: 0, or 1 when nothing exact was found |
+| `exit` | the exit status of the run: 0, 1 when nothing exact was found, or 2 when a path could not be read |
 | `exact` | the query matched as given (`rung` is `exact`) |
 | `rung` | `exact`, or the relaxed rung that answered |
 | `total` | eligible results: matched lines for a search, entries for a verb (for `impact`, referring files plus callers) |
 | `shown` | results the answer shows |
-| `complete` | `shown` is all of `total` and no fixed limit left names out; false when the budget or `--max-bytes` left results out, when `--fresh none` answered from the index without checking the tree, when `callers --depth 2` (also run by `impact NAME`) leaves names out under its fixed limit (12 callers expanded, 12 names each), or, for `show`, when it clipped a body |
+| `complete` | `shown` is all of `total` and no fixed limit left names out; false when the budget or `--max-bytes` left results out, when `--fresh none` answered from the index without checking the tree, when `callers --depth 2` (also run by `impact NAME`) leaves names out under its fixed limit (12 callers expanded, 12 names each), when a file could not be opened or read or a directory could not be listed (`skipped_unreadable` in the footer is above 0), or, for `show`, when it clipped a body |
 | `truncated_by` | `"bytes"` when `--max-bytes` cut the answer, `"budget"` when it is otherwise not complete (null when only `--fresh none` made it not complete, since nothing was cut), `"cap"` when only that depth-2 limit left names out, else null |
 | `source` | `index`, `index (phase 1)` or `scan`; `parse` or `regex` for a file `outline` read itself; `text` for `show` read from the file, or whose locations were not all read one way |
 | `fresh` | the freshness check an index answer ran (`stat`, `fsevents`, `none`; for `show`, the weakest of its locations), empty when files were read directly (a scan, or `show` and `outline` without the index) |
@@ -169,7 +169,8 @@ definition, or null), `score`, `clipped`.
 
 **`footer`**: `files_shown`, `files_total`, `demoted_files`, `demoted_hits`,
 `skipped_binary`, `binary_tails` (files whose search a later NUL ended; only
-when non-zero), `skipped_huge`, `rung_names` (the names a relaxed rung
+when non-zero), `skipped_huge`, `skipped_unreadable` (files that could not be
+opened or read and directories that could not be listed), `rung_names` (the names a relaxed rung
 used), `ignored_only` (`[files, hits]` found only in ignored or hidden files,
 or null), `ignored_partial` (those counts are a lower bound), `est_tokens`, `elapsed_ms`, `hints`, `related` (`[name, count]` longer
 identifiers), `layout`, `outcome`. In a budgeted answer `est_tokens` is the
@@ -214,7 +215,8 @@ Each file has `path`, `hits`, `kinds`, `file_flags` and `sample` (`[line,
 Text]`). `import_graph` is false when the answer had no import graph (a scan, or
 an index without symbols): `likely` is then empty. The budget cuts the groups
 and `definitions` as text cuts them. Footer: `name`, `definitions_total`,
-`files`, `callers_total`, `total_hits`, `elapsed_ms`, `outcome`.
+`files`, `callers_total`, `total_hits`, `elapsed_ms`, `outcome`,
+`skipped_unreadable`.
 
 **`impact --diff`**: a **`file`** record per changed file (`path`, `status`:
 added, modified, deleted, renamed or untracked, `old_path`, `binary`,
@@ -234,7 +236,7 @@ local and is not counted. Each use has `path`, `line`, `kind`, `direct`
 `file_flags`. The budget cuts the uses, a few at a time from every change.
 Footer: `base`, `commit`, `merge_base`, `staged_only`, `files`,
 `definitions`, `unsearched`, `elapsed_ms`, `outcome` (`total` counts
-changed files and uses).
+changed files and uses), `skipped_unreadable`.
 
 **`show`** records: `path`, `line` (as asked), `symbol` (the enclosing
 definition or null), `start_line`, `end_line`, `shown_to`, `clipped`, `text`
@@ -251,6 +253,12 @@ to read them: `def`, `refs`, `callers` and `outline` then give the same
 answer from the index and from a scan. `impls` still skips such files as
 implementors, in both backends. `outline` of a file over the limit lists no
 symbols and reports `skipped_huge` 1.
+
+`skipped_unreadable` in the same footers and in those of `impact` and
+`impact --diff` counts the files a verb could not open or read and the
+directories it could not list. `impact --diff` counts each path once across the
+searches for all its changed definitions. The key is left out when it is 0;
+when it is above 0, the `outcome` is not `complete` and its `exit` is 2.
 
 **`dir`** and **`file`** records (`map`): `dir` has `path`, `files`,
 `symbols`, `rank`; `file` has `path`, `rank`, `symbols`, `imported_by`,

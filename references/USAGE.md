@@ -22,6 +22,25 @@ spelled like one goes after `--` or as `./name`: `greeg foo -- index` and
 `greeg foo ./index` search the directory `index`, while `greeg foo index` is
 refused with exit 2, since `index` there would be the index command.
 
+### Paths greeg cannot read
+
+A file that cannot be opened or read, and a directory that cannot be listed,
+are reported during a search or a symbol verb. Each one goes to stderr as
+`greeg: PATH: REASON` (`greeg: noread.txt: Permission denied (os error 13)`),
+the first 20 in path order, then `greeg: N more paths could not be read`.
+`--no-messages` leaves those lines out. The footer or outcome line counts all
+of them (`skipped 2 unreadable`, joined with the binary and huge counts),
+`--json=greeg` reports `skipped_unreadable`, and the answer is incomplete.
+A file that vanished since it was listed is not counted.
+
+greeg exits 2 then, even when it found matches, as ripgrep and grep do. This
+is a compatibility change: before, such a run exited 0 or 1 and said nothing.
+A script that treats only 0 as success now sees an unreadable path.
+
+A query that runs out of open files or memory (`EMFILE`, `ENFILE`, `ENOMEM`)
+fails with an error naming the resource, after one retry of the open,
+instead of answering without the files it could not open.
+
 ### Exact and relaxed matching
 
 File searches with `-l`, `-c`, `--mode files|count`, `--budget 0`, or `--json`
