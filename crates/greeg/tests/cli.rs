@@ -406,6 +406,112 @@ fn a_bare_identifier_answers_about_the_whole_word() {
     );
 }
 
+/// A bare identifier held only inside longer identifiers in the searched
+/// scope is answered from those near-misses on the `exact` rung, as a scan
+/// does, even when another file outside the scope holds the whole word.
+#[test]
+fn a_scoped_bare_identifier_falls_back_to_near_misses() {
+    let f = empty_fixture();
+    w(&f.root.join("a/one.rs"), "fn zeta() {}\n");
+    w(
+        &f.root.join("b/two.rs"),
+        "fn zeta_new() {}\nlet x = zeta_new();\n",
+    );
+    f.indexed();
+
+    let o = f.run(&["--matching", "exact", "--fresh", "stat", "zeta", "b"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(text.contains("b/two.rs"), "{text}");
+    assert!(text.contains("fn zeta_new"), "{text}");
+    assert!(text.contains("let x = zeta_new"), "{text}");
+    let o = f.run(&[
+        "--matching",
+        "exact",
+        "--fresh",
+        "stat",
+        "--json=greeg",
+        "zeta",
+        "b",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let footer = json_footer(&o.stdout);
+    assert_eq!(footer["data"]["outcome"]["rung"], "exact");
+
+    let cases: [&[&str]; 4] = [
+        &["zeta", "b"],
+        &["-g", "two.rs", "zeta"],
+        &["-t", "rust", "zeta", "b"],
+        &["--json=greeg", "zeta", "b"],
+    ];
+    for args in cases {
+        let json = args.contains(&"--json=greeg");
+        let run = |extra: &[&str]| {
+            let mut a = args.to_vec();
+            a.extend(extra);
+            f.run(&a)
+        };
+        let indexed = run(&[]);
+        assert_eq!(indexed.status.code(), Some(0), "{args:?}: {indexed:?}");
+        let out = String::from_utf8_lossy(&indexed.stdout).into_owned();
+        if json {
+            let footer = json_footer(&indexed.stdout);
+            assert_eq!(footer["data"]["outcome"]["rung"], "exact", "{args:?}");
+            assert_eq!(footer["data"]["outcome"]["complete"], true, "{args:?}");
+        } else {
+            assert!(!out.contains("matched case-insensitive"), "{args:?}\n{out}");
+        }
+        assert!(out.contains("zeta_new();"), "{args:?}\n{out}");
+        assert!(out.contains("fn zeta_new"), "{args:?}\n{out}");
+        // same matches as a scan, compared in parity mode
+        let parity = ["--budget", "0", "--no-ladder"];
+        let plain: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|a| *a != "--json=greeg")
+            .collect();
+        let mut ia = plain.clone();
+        ia.extend(parity);
+        let mut sa = ia.clone();
+        sa.push("--no-index");
+        let (i, s) = (f.out(&ia), f.out(&sa));
+        assert_eq!(pairs(&i), pairs(&s), "{args:?}");
+        assert_eq!(
+            pairs(&i),
+            BTreeSet::from(["b/two.rs:1".to_string(), "b/two.rs:2".to_string()]),
+            "{args:?}"
+        );
+        // the default budget plans from words, so compare that run too
+        let mut ja = plain.clone();
+        ja.push("--json=greeg");
+        let mut js = ja.clone();
+        js.push("--no-index");
+        let (ji, js) = (f.run(&ja), f.run(&js));
+        let (ji, js) = (match_lines(&ji.stdout), match_lines(&js.stdout));
+        assert!(!ji.is_empty(), "{args:?}");
+        assert_eq!(ji, js, "{args:?}");
+    }
+}
+
+/// The `path:line` of every match record in a `--json=greeg` run.
+fn match_lines(stdout: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["type"] == "match")
+        .map(|r| format!("{}:{}", r["data"]["path"]["text"], r["data"]["line_number"]))
+        .collect()
+}
+
+/// The footer record of a `--json=greeg` run.
+fn json_footer(stdout: &[u8]) -> serde_json::Value {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["type"] == "footer")
+        .expect("a footer record")
+}
+
 // ---------------------------------------------------------------------------
 // rg-shaped streams
 // ---------------------------------------------------------------------------

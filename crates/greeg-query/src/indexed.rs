@@ -736,34 +736,7 @@ pub(crate) fn try_index(
     let identifier = o.budget != 0
         && !matches!(o.mode, Mode::Files | Mode::Count)
         && crate::shape::identifier_query(o);
-    let mut wq = plan::word_plan(&o.pattern, o.fixed_strings, casei, o.word, identifier);
-    // a bare identifier no live file holds as a whole word: its near-misses
-    // (`zeta` inside `zeta_new`) are this rung's answer, as before the word
-    // postings, so the trigram plan opens them instead of the ladder climbing
-    // to a mislabelled case-insensitive rung
-    if identifier
-        && !o.word
-        && wq
-            .as_deref()
-            .is_some_and(|alts| idx.word_candidates(alts).is_empty())
-    {
-        wq = None;
-    }
-    stats.plan = match &wq {
-        Some(alts) => format!(
-            "words {:?} · {q:?}",
-            alts.iter()
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect::<Vec<_>>()
-        ),
-        None => format!("{q:?}"),
-    };
-    let mut cands = idx.candidates_with(&q, wq.as_deref());
-    let related_index = if identifier && wq.is_some() {
-        idx.words_containing(&o.pattern, 4)
-    } else {
-        Vec::new()
-    };
+    let wq = plan::word_plan(&o.pattern, o.fixed_strings, casei, o.word, identifier);
     stats.files_walked = idx.live_count() as usize;
     // answer first: files the freshness check found changed
     // are searched from disk below with scan-mode classification, their
@@ -772,11 +745,7 @@ pub(crate) fn try_index(
     let mut extras: Vec<(Vec<u8>, u32)> = Vec::new(); // (rel, superseded id or NONE)
     if let Some(ch) = &op.pending {
         for (id, w) in &ch.modified {
-            cands.remove(*id);
             extras.push((w.rel.clone(), *id));
-        }
-        for id in &ch.deleted {
-            cands.remove(*id);
         }
         for w in &ch.added {
             extras.push((w.rel.clone(), NONE));
@@ -850,6 +819,51 @@ pub(crate) fn try_index(
         return Ok(Err("files the index skipped".into()));
     };
     extras.extend(also.into_iter().map(|rel| (rel, NONE)));
+    // a bare identifier whose word postings leave no indexed file in the
+    // searched scope holding the whole word: its near-misses (`zeta` inside
+    // `zeta_new`) are this rung's answer, as before the word postings, so the
+    // trigram plan opens them instead of the ladder climbing to a mislabelled
+    // case-insensitive rung
+    let mut wq = wq;
+    if identifier
+        && !o.word
+        && let Some(alts) = wq.as_deref()
+        && !idx.word_candidates(alts).iter().any(|id| {
+            let superseded = op.pending.as_ref().is_some_and(|ch| {
+                ch.deleted.contains(&id) || ch.modified.iter().any(|(m, _)| *m == id)
+            });
+            !superseded
+                && idx.rec(id).is_some_and(|rec| {
+                    sel.admit(idx.path(id).unwrap_or_default(), FileFlags(rec.flags))
+                        .is_some()
+                })
+        })
+    {
+        wq = None;
+    }
+    stats.plan = match &wq {
+        Some(alts) => format!(
+            "words {:?} · {q:?}",
+            alts.iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect::<Vec<_>>()
+        ),
+        None => format!("{q:?}"),
+    };
+    let mut cands = idx.candidates_with(&q, wq.as_deref());
+    let related_index = if identifier && wq.is_some() {
+        idx.words_containing(&o.pattern, 4)
+    } else {
+        Vec::new()
+    };
+    if let Some(ch) = &op.pending {
+        for (id, _) in &ch.modified {
+            cands.remove(*id);
+        }
+        for id in &ch.deleted {
+            cands.remove(*id);
+        }
+    }
     let display_rel = |rel: &[u8]| -> Option<Vec<u8>> {
         let paths = sel.paths();
         let i = paths
@@ -1752,6 +1766,56 @@ mod tests {
         let r = crate::scan(&o4).unwrap();
         assert_eq!(r.stats.candidates, 0);
         assert!(r.files.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A bare identifier the searched scope holds only inside longer
+    /// identifiers is planned from trigrams, while a scope that holds the
+    /// whole word keeps the word plan.
+    #[test]
+    fn scoped_bare_identifier_falls_back_to_trigrams() {
+        use greeg_index::build::{BuildOpts, build};
+        let base = std::env::temp_dir().join(format!("greeg-scoped-word-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("a/one.rs"), "fn zeta() {}\n").unwrap();
+        fs::write(
+            root.join("b/two.rs"),
+            "fn zeta_new() {}\nlet x = zeta_new();\n",
+        )
+        .unwrap();
+        build(
+            &root,
+            &dir,
+            &BuildOpts {
+                reader_threads: 1,
+                quiet: true,
+                phase1_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let o = |path: &str| Options {
+            root: root.clone(),
+            index_dir: Some(greeg_index::repo_of(&dir).to_path_buf()),
+            fresh: Fresh::None,
+            pattern: "zeta".to_string(),
+            word: false,
+            paths: vec![root.join(path)],
+            ..Default::default()
+        };
+        let r = crate::scan(&o("b")).unwrap();
+        assert!(!r.stats.plan.starts_with("words"), "{}", r.stats.plan);
+        assert_eq!(r.rung, Rung::Exact);
+        let rels: Vec<String> = r.files.iter().map(|f| f.rel_text().into_owned()).collect();
+        assert_eq!(rels.len(), 1);
+        assert!(rels[0].ends_with("b/two.rs"), "{rels:?}");
+        let r = crate::scan(&o("a")).unwrap();
+        assert!(r.stats.plan.starts_with("words"), "{}", r.stats.plan);
         let _ = fs::remove_dir_all(&base);
     }
 
