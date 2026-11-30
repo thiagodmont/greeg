@@ -597,12 +597,16 @@ to keep it there.
   still cannot be listed is no change.
   41 ms for 66k files. Below about 8,000 files this beats FSEvents, whose
   stream setup costs ~11 ms no matter how small the tree.
-* **Every query checks**: under `--fresh auto` each query runs the check, even
-  right after another one, so an edit is never missed. The cost is the stat
-  pass above on every call (0.8 ms at 849 files, 41 ms at 66k). The manifest
-  is verified as of when its check or build began reading the tree, not when
-  it was published, so a change made while either ran is found by the next
-  check. Only `--fresh none` answers without a check.
+* **Every query checks**: under `--fresh auto` each command runs the check
+  once, even right after another one, so an edit is never missed. The cost is
+  the stat pass above on every call (0.8 ms at 849 files, 41 ms at 66k). A
+  command that reads the index more than once reuses that check: the
+  relaxation ladder of a search that finds nothing, and `greeg show` with
+  several locations. A rung checks again only when the first answer found
+  changed files: their delta is deferred, so the index does not hold them
+  yet. The manifest is verified as of when its check or build began reading
+  the tree, not when it was published, so a change made while either ran is
+  found by the next check. Only `--fresh none` answers without a check.
 
 Only "not found", a file on the way (`ENOTDIR`), a symlink on the way
 (`ELOOP`) or a path the tree cannot hold makes a known file deleted. Any

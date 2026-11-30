@@ -1807,6 +1807,13 @@ pub struct ShowResult {
 /// hit turns into one exact read instead of a guessed `sed -n` range.
 pub fn show(o: &Options, locs: &[(String, u32)]) -> Result<ShowResult> {
     let t0 = Instant::now();
+    let parsed = |rel: &str| Lang::from_path(&o.root.join(rel)).has_grammar();
+    // one check answers every location; text files never read the index
+    let (settled, fresh) = if locs.iter().any(|(f, _)| parsed(f.trim_start_matches("./"))) {
+        settle(o)?
+    } else {
+        (o.clone(), "")
+    };
     let mut items = Vec::with_capacity(locs.len());
     // (source, fresh) of each location
     let mut read: Vec<(&'static str, &'static str)> = Vec::with_capacity(locs.len());
@@ -1815,14 +1822,17 @@ pub fn show(o: &Options, locs: &[(String, u32)]) -> Result<ShowResult> {
         let rel = file.trim_start_matches("./");
         let src = named_source(o, rel.as_bytes())?;
         let asked = (*asked).clamp(1, src.line_count().max(1));
-        let defs = if Lang::from_path(&o.root.join(rel)).has_grammar() {
+        let defs = if parsed(rel) {
             // a file named on the command line is always parsed, whatever its size
             let named = Options {
                 max_filesize: u64::MAX,
-                ..o.clone()
+                ..settled.clone()
             };
             let ol = outline(&named, rel)?;
-            read.push((ol.source, ol.fresh));
+            read.push(match ol.source {
+                "index" => ("index", fresh),
+                s => (s, ol.fresh),
+            });
             ol.defs
         } else {
             read.push(("text", ""));
@@ -2464,6 +2474,66 @@ mod tests {
             r.items[1].body.clipped,
             "the second body pays for the first"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Several locations share one working-tree check, and `--fresh none` runs none.
+    #[test]
+    fn show_checks_the_tree_once_for_all_its_locations() {
+        let base = std::env::temp_dir().join(format!("greeg-show-once-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn first() -> u32 {\n    1\n}\n\npub fn second() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        build(
+            &root,
+            &dir,
+            &BuildOpts {
+                reader_threads: 1,
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let o = Options {
+            root: root.clone(),
+            index_dir: Some(greeg_index::repo_of(&dir).to_path_buf()),
+            fresh: Fresh::Auto,
+            ..Default::default()
+        };
+        let locs = [("src/lib.rs".to_string(), 2), ("src/lib.rs".to_string(), 6)];
+        let checks = || indexed::CHECKS.with(|c| c.get());
+        // directories written with the build can read as touched until a query records them
+        indexed::open_fresh(&o, 1).unwrap().expect("index opened");
+
+        let before = checks();
+        let r = show(&o, &locs).unwrap();
+        assert_eq!(checks() - before, 1);
+        assert_eq!((r.source, r.fresh), ("index", "stat"));
+        let names: Vec<_> = r
+            .items
+            .iter()
+            .map(|it| it.def.as_ref().map(|d| d.name.as_str()))
+            .collect();
+        assert_eq!(names, [Some("first"), Some("second")]);
+
+        let before = checks();
+        let r = show(
+            &Options {
+                fresh: Fresh::None,
+                ..o.clone()
+            },
+            &locs,
+        )
+        .unwrap();
+        assert_eq!(checks(), before);
+        assert_eq!(r.fresh, "none");
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -575,6 +575,12 @@ pub fn open_for_graph(o: &Options, threads: usize) -> Result<Opened> {
     Err(rb.into())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The working-tree checks `open_fresh_with` ran on this thread.
+    pub(crate) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `open_fresh` with a hook run between the freshness check and the delta
 /// publish: a no-op in production, a racing writer in tests. `Err` names
 /// the rebuild queued instead.
@@ -643,6 +649,8 @@ fn open_fresh_with(
         let Some(ch) = fresh::check(&idx, &o.root, mode, stat_threads) else {
             break;
         };
+        #[cfg(test)]
+        CHECKS.with(|c| c.set(c.get() + 1));
         fresh_method = ch.method;
         fresh_changed = ch.count() + ch.deleted.len();
         // nothing is queued: the next check that reads the tree publishes
@@ -721,6 +729,7 @@ pub(crate) fn try_index(
         fresh_method: op.fresh_method,
         fresh_ms: op.fresh_ms,
         fresh_changed: op.fresh_changed,
+        fresh_pending: op.pending.is_some(),
         ..Default::default()
     };
 
