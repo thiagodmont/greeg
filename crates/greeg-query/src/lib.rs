@@ -2862,17 +2862,6 @@ fn is_plain_word(p: &str) -> bool {
     !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-pub(crate) fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if !c.is_alphanumeric() && c != '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Does the path argument look like a glob (`*`, `?`, `[`)?
 pub fn looks_like_glob(p: &Path) -> bool {
     p.to_string_lossy()
@@ -3018,7 +3007,7 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
             let mut o2 = o.clone();
             o2.pattern = alts
                 .iter()
-                .map(|a| regex_escape(a))
+                .map(|a| greeg_index::plan::escape(a))
                 .collect::<Vec<_>>()
                 .join("|");
             o2.fixed_strings = false;

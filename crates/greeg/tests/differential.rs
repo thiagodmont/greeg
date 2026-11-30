@@ -36,7 +36,7 @@ const WORDS: &[&str] = &[
 ];
 const GLUE: &[&str] = &[
     " ", " ", " ", "(", ")", ".", ", ", " = ", "::", "->", "\t", "  ", "\"", "'", ";", "{", "}",
-    "[", "]", " + ", "#", "//", "/*", "*/", "0", "42", "1234",
+    "[", "]", " + ", "#", "//", "/*", "*/", "0", "42", "1234", "<", ">", "=>", "<=",
 ];
 
 fn line(rng: &mut Rng) -> String {
@@ -77,7 +77,7 @@ fn write(root: &Path, rel: &str, body: &[u8]) {
 /// A pattern and its flags: literals taken from the files, words, and regexes.
 fn query(rng: &mut Rng, corpus: &[Vec<u8>]) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
-    match rng.below(10) {
+    match rng.below(12) {
         0..=3 => {
             let text = &corpus[rng.below(corpus.len())];
             let s = String::from_utf8_lossy(text).into_owned();
@@ -93,7 +93,26 @@ fn query(rng: &mut Rng, corpus: &[Vec<u8>]) -> Vec<String> {
                 a.extend(["-F".into(), "-e".into(), lit]);
             }
         }
-        4..=6 => {
+        4..=5 => {
+            // several -e literals are joined into one regex
+            a.push("-F".into());
+            for _ in 0..2 {
+                let text = &corpus[rng.below(corpus.len())];
+                let s = String::from_utf8_lossy(text).into_owned();
+                let chars: Vec<char> = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                let lit: String = if chars.is_empty() {
+                    "foo".into()
+                } else {
+                    let start = rng.below(chars.len());
+                    let len = 1 + rng.below(6);
+                    chars[start..(start + len).min(chars.len())]
+                        .iter()
+                        .collect()
+                };
+                a.extend(["-e".into(), lit]);
+            }
+        }
+        6..=8 => {
             a.push("-e".into());
             a.push(rng.pick(WORDS).to_string());
         }
