@@ -1396,6 +1396,35 @@ fn verb_json_paths_name_the_file_exactly() {
     }
 }
 
+/// Several `-F -e` literals are escaped before they are joined into one regex,
+/// so `>`, `->` and non-ASCII symbols keep their literal meaning.
+#[test]
+fn fixed_literals_joined_with_e_match_literally() {
+    let f = empty_fixture();
+    w(
+        &f.root.join("a.rs"),
+        "fn f(x: &T) -> u8 { 0 }\nlet g = |x| => x;\nif a <= b { }\nlet v: Vec<u8> = Vec::new();\n",
+    );
+    w(&f.root.join("b.txt"), "word only\n");
+    f.indexed();
+    let cases: [(&[&str], &str); 3] = [
+        (&["-F", "-e", "Vec<u8>", "-e", "zzz", "-l"], "a.rs\n"),
+        (&["-F", "-e", "->", "-e", "=>", "-l"], "a.rs\n"),
+        (&["-F", "-e", "a—b", "-e", "word", "-l"], "b.txt\n"),
+    ];
+    for backend in [&[][..], &["--no-index"][..]] {
+        for (args, want) in cases {
+            let o = f.run(&[args, backend].concat());
+            assert_eq!(o.status.code(), Some(0), "{args:?} {backend:?}: {o:?}");
+            assert_eq!(
+                String::from_utf8(o.stdout).unwrap(),
+                want,
+                "{args:?} {backend:?}"
+            );
+        }
+    }
+}
+
 /// A build killed at any point never changes an answer: the next query
 /// answers as a scan does, including files added since, and the next build
 /// publishes.

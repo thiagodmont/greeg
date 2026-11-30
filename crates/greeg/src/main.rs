@@ -1062,20 +1062,18 @@ fn join_patterns(pats: &[String], fixed: bool) -> (String, bool) {
     }
     let alts: Vec<String> = pats
         .iter()
-        .map(|p| format!("(?:{})", if fixed { regex_escape(p) } else { p.clone() }))
+        .map(|p| {
+            format!(
+                "(?:{})",
+                if fixed {
+                    greeg_index::plan::escape(p)
+                } else {
+                    p.clone()
+                }
+            )
+        })
         .collect();
     (alts.join("|"), false)
-}
-
-fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if !c.is_alphanumeric() && c != '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Rendering choices that live outside `Options`.
@@ -3116,6 +3114,16 @@ mod tests {
             join_patterns(&["a.b".into(), "-x".into()], true),
             (r"(?:a\.b)|(?:\-x)".into(), false)
         );
+        assert_eq!(
+            join_patterns(&["Vec<u8>".into(), "zzz".into()], true),
+            ("(?:Vec<u8>)|(?:zzz)".into(), false)
+        );
+        for lit in ["<", ">", "->", "=>", "Vec<u8>", "a—b", "→", " ", "\t"] {
+            let (joined, fixed) = join_patterns(&[lit.into(), "zzz".into()], true);
+            assert!(!fixed);
+            greeg_index::plan::plan(&joined, false, false)
+                .unwrap_or_else(|e| panic!("{lit:?}: {e}"));
+        }
     }
 
     #[test]
