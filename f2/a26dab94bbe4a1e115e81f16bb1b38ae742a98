@@ -1,0 +1,29 @@
+bench/hooks.py
+  s_bf8f8f93bf7fa6::t_016187df2fa0a4 38-41
+crates/greeg/src/hook.rs
+  s_bf8f8f93bf7fa6::t_0258de22ace38d 11-15,101-105
+crates/greeg/src/rewrite.rs
+  s_bf8f8f93bf7fa6::t_0dcf4aa656c6c1 959-1100,1247-1248,1272,1274-1283,1362-1425
+crates/greeg/tests/hooks.rs
+  s_bf8f8f93bf7fa6::t_20c3bc4a1430db 232-272
+references/ARCHITECTURE.md
+  s_bf8f8f93bf7fa6::t_dfdb233cc27ce3 358,385
+references/USAGE.md
+  s_bf8f8f93bf7fa6::t_8cd3d3194cc8c8 335-340
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f2a26dab94bbe4a1e115e81f16bb1b38ae742a98",
+  "prompts": {},
+  "sessions": {
+    "s_bf8f8f93bf7fa6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "49b6a33f-f19e-469a-8151-9d6fe39c0276",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
