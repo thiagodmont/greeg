@@ -1,0 +1,29 @@
+crates/greeg-query/src/verbs.rs
+  s_b9719198dcf76b::t_4aa19dbd35ca28 731-759,778-783,809-813
+crates/greeg/tests/known_gaps.rs
+  s_3aa2be11bdd714::t_11f1b1c725b408 2674-2722
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "110395d44c4dae85b55f73450bb2be58f98e14ec",
+  "prompts": {},
+  "sessions": {
+    "s_3aa2be11bdd714": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2b5d1889-d039-429a-b94e-2198b0808290",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    },
+    "s_b9719198dcf76b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e6b6e23a-fc66-48b7-acb8-05833a67649e",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
