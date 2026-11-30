@@ -1043,6 +1043,8 @@ struct DiffFooter<'a> {
     unsearched: usize,
     elapsed_ms: f64,
     outcome: OutcomeRec,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// `impact --diff`: a `file` record per changed file, a `change` record per
@@ -1151,6 +1153,7 @@ pub(crate) fn impact_diff(
             unsearched: r.unsearched,
             elapsed_ms: r3(r.elapsed_ms),
             outcome: OutcomeRec::of(oc),
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -1197,6 +1200,8 @@ struct ImpactFooter<'a> {
     total_hits: usize,
     elapsed_ms: f64,
     outcome: OutcomeRec,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// The first `defs` definitions, `caps` files of each group (likely,
@@ -1236,6 +1241,7 @@ pub(crate) fn impact(
             total_hits: r.total_hits,
             elapsed_ms: r3(r.elapsed_ms),
             outcome: OutcomeRec::of(oc),
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }

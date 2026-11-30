@@ -2614,6 +2614,11 @@ impl StatsAcc {
         }
     }
 
+    /// Drop the unreadable paths noted so far; the exhaustion record stays.
+    pub(crate) fn forget_unreadable(&self) {
+        self.unreadable.lock().unwrap().clear();
+    }
+
     /// Note the failures a walk met.
     pub(crate) fn fail_walk(&self, root: &Path, err: &ignore::Error) {
         let mut found = Vec::new();
@@ -2743,6 +2748,8 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
             }
         }
     };
+    // the scan reads every path the declined index attempt failed on again
+    acc.forget_unreadable();
     let root = &o.root;
     // what the walk finds below a root is read without following a symlink;
     // a root itself, named on the command line, is resolved as given

@@ -58,7 +58,7 @@ pub struct DiffImpactResult {
     pub unsearched: usize,
     pub source: &'static str,
     pub fresh: &'static str,
-    /// Paths the searches for the uses could not read (most of any one search).
+    /// Distinct paths that any of the searches for the uses could not read.
     pub skipped_unreadable: usize,
     pub elapsed_ms: f64,
 }
@@ -356,7 +356,7 @@ pub fn impact_diff(o: &Options, spec: &DiffSpec) -> Result<DiffImpactResult> {
     };
     let use_index = opened.is_some();
     drop(opened);
-    let mut skipped_unreadable = 0usize;
+    let mut unreadable: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
     let mut impacts: Vec<DefImpact> = Vec::with_capacity(order.len());
     for (fi, di) in order {
         let d = &changes.files[fi].defs[di];
@@ -391,7 +391,7 @@ pub fn impact_diff(o: &Options, spec: &DiffSpec) -> Result<DiffImpactResult> {
         so.use_index = use_index;
         so.fresh = greeg_index::fresh::Mode::None;
         let mut r = scan(&so)?;
-        skipped_unreadable = skipped_unreadable.max(r.stats.unreadable.len());
+        unreadable.extend(r.stats.unreadable.iter().map(|u| u.rel.clone()));
         let (mut sites, mut values, mut weak) = (Vec::new(), Vec::new(), Vec::new());
         let (mut total, mut direct_total, mut values_total, mut edited, mut files) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -489,7 +489,7 @@ pub fn impact_diff(o: &Options, spec: &DiffSpec) -> Result<DiffImpactResult> {
         unsearched,
         source,
         fresh,
-        skipped_unreadable,
+        skipped_unreadable: unreadable.len(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
 }

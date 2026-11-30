@@ -215,7 +215,8 @@ Each file has `path`, `hits`, `kinds`, `file_flags` and `sample` (`[line,
 Text]`). `import_graph` is false when the answer had no import graph (a scan, or
 an index without symbols): `likely` is then empty. The budget cuts the groups
 and `definitions` as text cuts them. Footer: `name`, `definitions_total`,
-`files`, `callers_total`, `total_hits`, `elapsed_ms`, `outcome`.
+`files`, `callers_total`, `total_hits`, `elapsed_ms`, `outcome`,
+`skipped_unreadable`.
 
 **`impact --diff`**: a **`file`** record per changed file (`path`, `status`:
 added, modified, deleted, renamed or untracked, `old_path`, `binary`,
@@ -235,7 +236,7 @@ local and is not counted. Each use has `path`, `line`, `kind`, `direct`
 `file_flags`. The budget cuts the uses, a few at a time from every change.
 Footer: `base`, `commit`, `merge_base`, `staged_only`, `files`,
 `definitions`, `unsearched`, `elapsed_ms`, `outcome` (`total` counts
-changed files and uses).
+changed files and uses), `skipped_unreadable`.
 
 **`show`** records: `path`, `line` (as asked), `symbol` (the enclosing
 definition or null), `start_line`, `end_line`, `shown_to`, `clipped`, `text`
@@ -253,9 +254,11 @@ answer from the index and from a scan. `impls` still skips such files as
 implementors, in both backends. `outline` of a file over the limit lists no
 symbols and reports `skipped_huge` 1.
 
-`skipped_unreadable` in the same footers counts the files a verb could not open
-or read and the directories it could not list. The key is left out when it is
-0; the `outcome` is then not `complete` and its `exit` is 2.
+`skipped_unreadable` in the same footers and in those of `impact` and
+`impact --diff` counts the files a verb could not open or read and the
+directories it could not list. `impact --diff` counts each path once across the
+searches for all its changed definitions. The key is left out when it is 0;
+when it is above 0, the `outcome` is not `complete` and its `exit` is 2.
 
 **`dir`** and **`file`** records (`map`): `dir` has `path`, `files`,
 `symbols`, `rank`; `file` has `path`, `rank`, `symbols`, `imported_by`,
