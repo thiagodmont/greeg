@@ -81,6 +81,7 @@ pub fn search(r: &ScanResult, rep: &Report) -> Value {
             "skipped_binary": s.skipped_binary,
             "binary_tails": s.binary_tails,
             "skipped_huge": s.skipped_huge,
+            "skipped_unreadable": s.unreadable.len(),
             "ignored_only": r.ignored_only.map(|(files, hits)| json!({"files": files, "hits": hits})),
         },
         "ranking": {
@@ -173,6 +174,9 @@ pub fn write_text(
         n(&f["binary_tails"]),
         n(&f["skipped_huge"])
     ));
+    if n(&f["skipped_unreadable"]) > 0 {
+        parts.push(format!("unreadable {}", n(&f["skipped_unreadable"])));
+    }
     if let Some(io) = f["ignored_only"].as_object() {
         parts.push(format!(
             "only in ignored files: {} files, {} hits",

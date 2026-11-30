@@ -93,12 +93,12 @@ Every footer has `outcome`:
 
 | Field | Meaning |
 |---|---|
-| `exit` | the exit status of the run: 0, or 1 when nothing exact was found |
+| `exit` | the exit status of the run: 0, 1 when nothing exact was found, or 2 when a path could not be read |
 | `exact` | the query matched as given (`rung` is `exact`) |
 | `rung` | `exact`, or the relaxed rung that answered |
 | `total` | eligible results: matched lines for a search, entries for a verb (for `impact`, referring files plus callers) |
 | `shown` | results the answer shows |
-| `complete` | `shown` is all of `total` and no fixed limit left names out; false when the budget or `--max-bytes` left results out, when `--fresh none` answered from the index without checking the tree, when `callers --depth 2` (also run by `impact NAME`) leaves names out under its fixed limit (12 callers expanded, 12 names each), or, for `show`, when it clipped a body |
+| `complete` | `shown` is all of `total` and no fixed limit left names out; false when the budget or `--max-bytes` left results out, when `--fresh none` answered from the index without checking the tree, when `callers --depth 2` (also run by `impact NAME`) leaves names out under its fixed limit (12 callers expanded, 12 names each), when a file could not be opened or read or a directory could not be listed (`skipped_unreadable` in the footer is above 0), or, for `show`, when it clipped a body |
 | `truncated_by` | `"bytes"` when `--max-bytes` cut the answer, `"budget"` when it is otherwise not complete (null when only `--fresh none` made it not complete, since nothing was cut), `"cap"` when only that depth-2 limit left names out, else null |
 | `source` | `index`, `index (phase 1)` or `scan`; `parse` or `regex` for a file `outline` read itself; `text` for `show` read from the file, or whose locations were not all read one way |
 | `fresh` | the freshness check an index answer ran (`stat`, `fsevents`, `none`; for `show`, the weakest of its locations), empty when files were read directly (a scan, or `show` and `outline` without the index) |
@@ -169,7 +169,8 @@ definition, or null), `score`, `clipped`.
 
 **`footer`**: `files_shown`, `files_total`, `demoted_files`, `demoted_hits`,
 `skipped_binary`, `binary_tails` (files whose search a later NUL ended; only
-when non-zero), `skipped_huge`, `rung_names` (the names a relaxed rung
+when non-zero), `skipped_huge`, `skipped_unreadable` (files that could not be
+opened or read and directories that could not be listed), `rung_names` (the names a relaxed rung
 used), `ignored_only` (`[files, hits]` found only in ignored or hidden files,
 or null), `ignored_partial` (those counts are a lower bound), `est_tokens`, `elapsed_ms`, `hints`, `related` (`[name, count]` longer
 identifiers), `layout`, `outcome`. In a budgeted answer `est_tokens` is the
@@ -251,6 +252,10 @@ to read them: `def`, `refs`, `callers` and `outline` then give the same
 answer from the index and from a scan. `impls` still skips such files as
 implementors, in both backends. `outline` of a file over the limit lists no
 symbols and reports `skipped_huge` 1.
+
+`skipped_unreadable` in the same footers counts the files a verb could not open
+or read and the directories it could not list. The key is left out when it is
+0; the `outcome` is then not `complete` and its `exit` is 2.
 
 **`dir`** and **`file`** records (`map`): `dir` has `path`, `files`,
 `symbols`, `rank`; `file` has `path`, `rank`, `symbols`, `imported_by`,

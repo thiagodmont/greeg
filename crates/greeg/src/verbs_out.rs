@@ -47,6 +47,7 @@ pub(crate) fn finish(mut w: impl Write, verb: &'static str, o: &Outcome) -> Resu
 
 /// Record the run with the outcome's status; exit when it is not 0.
 pub(crate) fn finish_run(mut info: crate::stats::RunInfo, o: &Outcome) -> Result<()> {
+    report_unreadable(o.skipped_unreadable > 0);
     let exit = o.exit_code();
     info.exit = exit;
     crate::stats::record_run(info);
@@ -55,6 +56,35 @@ pub(crate) fn finish_run(mut info: crate::stats::RunInfo, o: &Outcome) -> Result
         std::process::exit(exit);
     }
     Ok(())
+}
+
+/// Paths named on stderr before the line that counts the rest.
+const UNREADABLE_LISTED: usize = 20;
+
+/// Set by `--no-messages`: the unreadable paths are counted, not named.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Name on stderr the paths the query could not read, `greeg: PATH: REASON`,
+/// the first `UNREADABLE_LISTED` in path order and then how many more.
+///
+/// Only an answer that counts unreadable paths names any: a secondary scan's
+/// failures are not in the answer's count or exit status, so naming them would
+/// make stderr disagree with both.
+fn report_unreadable(counted: bool) {
+    let (shown, more) = greeg_query::take_unreadable(UNREADABLE_LISTED);
+    if !counted || QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for u in shown {
+        eprintln!("greeg: {}: {}", greeg_index::rel::key(&u.rel), u.reason);
+    }
+    if more > 0 {
+        eprintln!("greeg: {more} more paths could not be read");
+    }
 }
 
 /// The outcome line that ends a text answer: what the budget cut
@@ -80,6 +110,9 @@ pub(crate) fn outcome_line(
     }
     if let Some(ng) = &o.no_grammar {
         terms.push(ng.describe());
+    }
+    if o.skipped_unreadable > 0 {
+        terms.push(format!("skipped {} unreadable", o.skipped_unreadable));
     }
     if o.skipped_huge > 0 {
         let s = if o.skipped_huge == 1 { "" } else { "s" };
@@ -350,6 +383,7 @@ fn answered_outcome(
         byte_cut: false,
         no_grammar: None,
         skipped_huge: 0,
+        skipped_unreadable: 0,
         capped: None,
     }
 }
@@ -625,6 +659,7 @@ pub fn run_def(
         byte_cut: false,
         no_grammar,
         skipped_huge: r.skipped_huge,
+        skipped_unreadable: r.skipped_unreadable,
         capped: None,
     };
     let w = out();
@@ -1232,6 +1267,7 @@ pub fn run_impls(c: &Common, o: &Options, name: &str) -> Result<()> {
         byte_cut: false,
         no_grammar,
         skipped_huge: r.skipped_huge,
+        skipped_unreadable: r.skipped_unreadable,
         capped: None,
     };
     if c.json() {
@@ -1986,6 +2022,7 @@ fn diff_outcome(r: &DiffImpactResult, shown_sites: usize) -> Outcome {
         byte_cut: false,
         no_grammar: None,
         skipped_huge: 0,
+        skipped_unreadable: r.skipped_unreadable,
         capped: None,
     }
 }
