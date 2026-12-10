@@ -238,7 +238,7 @@ pub fn walk(root: &Path) -> Result<(Vec<WalkedFile>, Vec<WalkedDir>)> {
 }
 
 /// Out of descriptors or memory: what is read then is not what is there.
-pub(crate) fn exhausted(e: &std::io::Error) -> bool {
+pub fn exhausted(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::OutOfMemory
         || matches!(
             e.raw_os_error(),

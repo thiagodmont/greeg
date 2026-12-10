@@ -146,6 +146,18 @@ impl Fixture {
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
+    /// stdout of a run that could not read some path: exit status 2.
+    fn out_unreadable(&self, args: &[&str]) -> String {
+        let o = self.run(args);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "greeg {args:?} stderr: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
     fn err(&self, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.run(args).stderr).into_owned()
     }
@@ -3914,6 +3926,8 @@ fn impact_diff_loads_a_path_with_a_space() {
         .map(|r| r["data"]["path"]["text"].as_str().unwrap().to_string())
         .collect();
     assert!(paths.contains(&"src/sp ace.py".to_string()), "{paths:?}");
+    let ft = footer_of(&out)["data"].clone();
+    assert!(ft.get("skipped_unreadable").is_none(), "{ft}");
 
     let text = f.out(&["impact", "--diff"]);
     assert!(!text.contains('\t'), "{text:?}");
@@ -4907,7 +4921,7 @@ fn a_file_that_cannot_be_stat_ed_is_not_deleted() {
     }
     // past the window in which a check leaves the stamp as it is
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let scanned = pairs(&f.out(&["--no-index", "--budget", "0", "needle_nu"]));
+    let scanned = pairs(&f.out_unreadable(&["--no-index", "--budget", "0", "needle_nu"]));
     let outcome = |args: &[&str]| -> serde_json::Value {
         let o = f.run(&[&["--fresh", "stat", "--json"][..], args].concat());
         String::from_utf8_lossy(&o.stdout)
@@ -4920,7 +4934,7 @@ fn a_file_that_cannot_be_stat_ed_is_not_deleted() {
     let oc = outcome(&["--budget", "0", "needle_nu"]);
     assert_ne!(oc["source"], "index", "{oc}");
     assert_eq!(
-        pairs(&f.out(&["--fresh", "stat", "--budget", "0", "needle_nu"])),
+        pairs(&f.out_unreadable(&["--fresh", "stat", "--budget", "0", "needle_nu"])),
         scanned
     );
     // a verb publishes its check before answering
@@ -5571,5 +5585,313 @@ fn an_unchecked_index_answer_is_not_complete() {
         assert!(oc["truncated_by"].is_null(), "{args:?} {oc}");
         let scan = footer_of(&["--no-index"]);
         assert_eq!(scan["complete"], true, "{args:?} {scan}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// paths that cannot be read
+// ---------------------------------------------------------------------------
+
+/// `ok/a.txt`, `noread.txt` and `locked/b.txt`, each holding `needle`, the
+/// last two unreadable once the index is built. `None` as root, which reads
+/// a mode-000 directory.
+fn unreadable_fixture() -> Option<Fixture> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = empty_fixture();
+    w(&f.root.join("ok/a.txt"), "needle\n");
+    w(&f.root.join("noread.txt"), "needle\n");
+    w(&f.root.join("locked/b.txt"), "needle\n");
+    settle(&f.root);
+    f.indexed();
+    let mode = |p: &str, m: u32| fs::set_permissions(f.root.join(p), fs::Permissions::from_mode(m));
+    mode("noread.txt", 0o000).unwrap();
+    mode("locked", 0o000).unwrap();
+    if fs::read_dir(f.root.join("locked")).is_ok() {
+        restore_readable(&f);
+        eprintln!("skipped: this user reads a mode-000 directory (root)");
+        return None;
+    }
+    Some(f)
+}
+
+fn restore_readable(f: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+    for (p, m) in [("locked", 0o755), ("noread.txt", 0o644)] {
+        let _ = fs::set_permissions(f.root.join(p), fs::Permissions::from_mode(m));
+    }
+}
+
+/// What a run printed, with the permissions restored before any assertion.
+struct Ran {
+    out: String,
+    err: String,
+    code: Option<i32>,
+}
+
+fn run_unreadable(f: &Fixture, args: &[&str]) -> Ran {
+    let o = f.run(args);
+    Ran {
+        out: String::from_utf8_lossy(&o.stdout).into_owned(),
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        code: o.status.code(),
+    }
+}
+
+fn footer_line(out: &str) -> &str {
+    out.lines()
+        .find(|l| l.contains(" hits · ") || *l == "no hits")
+        .expect("a footer line")
+}
+
+fn greeg_lines<'a>(err: &'a str, named: &str) -> Vec<&'a str> {
+    err.lines()
+        .filter(|l| l.starts_with("greeg: ") && l.contains(named))
+        .collect()
+}
+
+#[test]
+fn unreadable_paths_are_named_counted_and_exit_2() {
+    let Some(f) = unreadable_fixture() else {
+        return;
+    };
+    let mut ran = Vec::new();
+    for backend in [&[][..], &["--no-index"][..]] {
+        let with = |rest: &[&str]| -> Vec<String> {
+            backend
+                .iter()
+                .chain(rest)
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+        };
+        let go = |rest: &[&str]| {
+            let args = with(rest);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_unreadable(&f, &args)
+        };
+        ran.push((
+            backend.to_vec(),
+            go(&["-l", "needle"]),
+            go(&["needle"]),
+            go(&["--json=greeg", "needle"]),
+            go(&["-l", "needle", "noread.txt"]),
+            go(&["--no-messages", "-l", "needle"]),
+        ));
+    }
+    restore_readable(&f);
+    for (backend, list, text, json, named, quiet) in ran {
+        let why = format!("{backend:?}");
+        assert_eq!(list.out.lines().collect::<Vec<_>>(), ["ok/a.txt"], "{why}");
+        assert_eq!(list.code, Some(2), "{why}");
+        assert_eq!(greeg_lines(&list.err, "noread.txt").len(), 1, "{why}");
+        assert_eq!(greeg_lines(&list.err, "locked").len(), 1, "{why}");
+        let footer = footer_line(&text.out);
+        assert!(footer.contains("skipped 2 unreadable"), "{why}: {footer}");
+        assert_ne!(footer, "1 hits · 1 files", "{why}");
+        let ft = footer_of(&json.out)["data"].clone();
+        assert_eq!(ft["skipped_unreadable"], 2, "{why}: {ft}");
+        assert_eq!(ft["outcome"]["complete"], false, "{why}: {ft}");
+        assert_eq!(named.code, Some(2), "{why}");
+        let line = greeg_lines(&named.err, "noread.txt");
+        assert_eq!(line.len(), 1, "{why}: {}", named.err);
+        assert!(line[0].contains("Permission denied"), "{why}: {line:?}");
+        assert!(!named.out.contains("no hits"), "{why}");
+        assert!(greeg_lines(&quiet.err, "noread.txt").is_empty(), "{why}");
+        assert_eq!(quiet.code, Some(2), "{why}");
+    }
+}
+
+#[test]
+fn more_than_twenty_unreadable_files_are_listed_twenty_then_counted() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = empty_fixture();
+    w(&f.root.join("ok.txt"), "needle\n");
+    for i in 0..25 {
+        let p = f.root.join(format!("denied{i:02}.txt"));
+        w(&p, "needle\n");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let readable = fs::read(f.root.join("denied00.txt")).is_ok();
+    let ran = run_unreadable(&f, &["--no-index", "needle"]);
+    for i in 0..25 {
+        let p = f.root.join(format!("denied{i:02}.txt"));
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    if readable {
+        eprintln!("skipped: this user reads a mode-000 file (root)");
+        return;
+    }
+    let listed: Vec<_> = ran
+        .err
+        .lines()
+        .filter(|l| l.starts_with("greeg: denied") && l.contains("Permission denied"))
+        .collect();
+    assert_eq!(listed.len(), 20, "{}", ran.err);
+    assert!(listed[0].starts_with("greeg: denied00.txt: "), "{listed:?}");
+    assert!(
+        listed[19].starts_with("greeg: denied19.txt: "),
+        "{listed:?}"
+    );
+    let more: Vec<_> = ran.err.lines().filter(|l| l.contains("5 more")).collect();
+    assert_eq!(more, ["greeg: 5 more paths could not be read"]);
+    assert!(
+        footer_line(&ran.out).contains("skipped 25 unreadable"),
+        "{}",
+        ran.out
+    );
+}
+
+#[test]
+fn a_verb_that_cannot_read_a_file_says_so_and_exits_2() {
+    let Some(f) = unreadable_fixture() else {
+        return;
+    };
+    let mut ran = Vec::new();
+    for backend in [&[][..], &["--no-index"][..]] {
+        let mut text = backend.to_vec();
+        text.extend(["refs", "needle"]);
+        let mut json = backend.to_vec();
+        json.extend(["--json=greeg", "refs", "needle"]);
+        ran.push((
+            backend.to_vec(),
+            run_unreadable(&f, &text),
+            run_unreadable(&f, &json),
+        ));
+    }
+    restore_readable(&f);
+    for (backend, text, json) in ran {
+        let why = format!("{backend:?}");
+        assert_eq!(text.code, Some(2), "{why}: {}", text.err);
+        assert!(text.out.contains("unreadable"), "{why}: {}", text.out);
+        assert_eq!(json.code, Some(2), "{why}");
+        let ft = footer_of(&json.out)["data"].clone();
+        assert!(
+            ft["skipped_unreadable"].as_u64().unwrap() > 0,
+            "{why}: {ft}"
+        );
+    }
+}
+
+#[test]
+fn impact_reports_unreadable_files_in_its_json_footer() {
+    let Some(f) = unreadable_fixture() else {
+        return;
+    };
+    let mut ran = Vec::new();
+    for backend in [&[][..], &["--no-index"][..]] {
+        let mut json = backend.to_vec();
+        json.extend(["--json=greeg", "impact", "needle"]);
+        ran.push((backend.to_vec(), run_unreadable(&f, &json)));
+    }
+    restore_readable(&f);
+    for (backend, json) in ran {
+        let why = format!("{backend:?}");
+        assert_eq!(json.code, Some(2), "{why}: {}", json.err);
+        let ft = footer_of(&json.out)["data"].clone();
+        assert!(
+            ft["skipped_unreadable"].as_u64().unwrap() > 0,
+            "{why}: {ft}"
+        );
+        assert_eq!(ft["outcome"]["complete"], false, "{why}: {ft}");
+    }
+}
+
+/// A scan that answers after the index declined reads again the paths the
+/// index attempt could not, and counts each once.
+#[test]
+#[cfg(debug_assertions)]
+fn a_scan_after_the_index_declined_counts_each_unreadable_path_once() {
+    let Some(f) = unreadable_fixture() else {
+        return;
+    };
+    // `--fresh none` reaches the index: the freshness check gives it up for
+    // the mode-000 directory
+    let o = f.run_env(
+        &["--fresh", "none", "--json=greeg", "--budget", "0", "needle"],
+        &[("GREEG_DEBUG_STREAM_CHECK", "first".as_ref())],
+    );
+    restore_readable(&f);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("answering from a scan and rebuilding the index"),
+        "{err}"
+    );
+    let ft = footer_of(&String::from_utf8_lossy(&o.stdout))["data"].clone();
+    assert_eq!(ft["skipped_unreadable"], 2, "{ft}");
+    assert_eq!(o.status.code(), Some(2), "{err}");
+}
+
+/// `impact --diff` counts the distinct paths any of its searches could not
+/// read, not the most any one search met.
+#[test]
+fn impact_diff_counts_the_unreadable_paths_of_all_its_searches() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = diff_fixture();
+    let extra = ["src/uses_scale.rs", "src/uses_tidy.rs"];
+    w(
+        &f.root.join(extra[0]),
+        "pub fn a() -> u32 {\n    crate::util::scale(1)\n}\n",
+    );
+    w(
+        &f.root.join(extra[1]),
+        "pub fn b() -> u32 {\n    crate::util::tidy()\n}\n",
+    );
+    git(&f, &["add", "-A"]);
+    git(&f, &["commit", "-q", "-m", "uses"]);
+    f.indexed();
+    w(
+        &f.root.join("src/util.rs"),
+        "pub fn load_config() -> u32 {\n    7\n}\n\npub fn scale(x: u32, y: u32) -> u32 {\n    x * y\n}\n\npub fn tidy(z: u8) -> u32 {\n    1\n}\n",
+    );
+    // `git diff` would otherwise fail to hash the mode-000 files
+    git(&f, &["update-index", "--skip-worktree", extra[0], extra[1]]);
+    let mode = |m: u32| {
+        for p in extra {
+            fs::set_permissions(f.root.join(p), fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0o000);
+    if fs::read(f.root.join(extra[0])).is_ok() {
+        mode(0o644);
+        eprintln!("skipped: this user reads a mode-000 file (root)");
+        return;
+    }
+    let mut ran = Vec::new();
+    // `--fresh none` keeps each indexed search to the files holding its own
+    // name; the freshness check would take the chmod for an edit
+    for backend in [&["--fresh", "none"][..], &["--no-index"][..]] {
+        let mut text = backend.to_vec();
+        text.extend(["impact", "--diff"]);
+        let mut json = backend.to_vec();
+        json.extend(["impact", "--diff", "--json=greeg", "--budget", "0"]);
+        ran.push((
+            backend.to_vec(),
+            run_unreadable(&f, &text),
+            run_unreadable(&f, &json),
+        ));
+    }
+    mode(0o644);
+    for (backend, text, json) in ran {
+        let why = format!("{backend:?}");
+        assert_eq!(text.code, Some(2), "{why}: {}", text.err);
+        assert!(
+            text.out.contains("skipped 2 unreadable"),
+            "{why}: {}",
+            text.out
+        );
+        assert_eq!(json.code, Some(2), "{why}: {}", json.err);
+        let ft = footer_of(&json.out)["data"].clone();
+        assert_eq!(ft["skipped_unreadable"], 2, "{why}: {ft}");
+        assert_eq!(ft["outcome"]["complete"], false, "{why}: {ft}");
+        let source = if backend[0] == "--no-index" {
+            "scan"
+        } else {
+            "index"
+        };
+        assert_eq!(ft["outcome"]["source"], source, "{why}: {ft}");
+        for ran in [&text, &json] {
+            for p in extra {
+                assert_eq!(greeg_lines(&ran.err, p).len(), 1, "{why}: {}", ran.err);
+            }
+        }
     }
 }

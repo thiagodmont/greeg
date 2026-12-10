@@ -1523,3 +1523,64 @@ fn host_payloads_get_replies_their_host_accepts() {
         }
     }
 }
+
+/// A rewritten search exits as the tool it replaces does when a file or a
+/// directory cannot be read: 2, with the readable matches listed.
+#[test]
+fn rewritten_lists_exit_2_as_rg_and_grep_do_when_paths_are_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let rg = Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let f = Fixture::new();
+    let tree = f.0.join("tree");
+    fs::create_dir_all(tree.join("ok")).unwrap();
+    fs::create_dir_all(tree.join("locked")).unwrap();
+    for p in ["ok/a.txt", "noread.txt", "locked/b.txt"] {
+        fs::write(tree.join(p), "needle\n").unwrap();
+    }
+    let set = |p: &str, m: u32| fs::set_permissions(tree.join(p), fs::Permissions::from_mode(m));
+    set("noread.txt", 0o000).unwrap();
+    set("locked", 0o000).unwrap();
+    let restore = || {
+        let _ = set("locked", 0o755);
+        let _ = set("noread.txt", 0o644);
+    };
+    if fs::read_dir(tree.join("locked")).is_ok() {
+        restore();
+        eprintln!("skipped: this user reads a mode-000 directory (root)");
+        return;
+    }
+    let lines = |out: &[u8]| -> Vec<String> {
+        let mut v: Vec<String> = String::from_utf8_lossy(out)
+            .lines()
+            .map(|l| l.strip_prefix("./").unwrap_or(l).to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let mut ran = Vec::new();
+    for (tool, command) in [("rg", "rg -l needle ."), ("grep", "grep -rl needle .")] {
+        if tool == "rg" && !rg {
+            eprintln!("skipped rg: not on PATH");
+            continue;
+        }
+        let real = f.command("/bin/sh").args(["-c", command]).output().unwrap();
+        let rewritten = f.rewrite("claude", command);
+        let found = [true, false].map(|indexed| f.search(&rewritten, indexed));
+        ran.push((command, real, found));
+    }
+    restore();
+    for (command, real, found) in ran {
+        for (i, greeg) in found.iter().enumerate() {
+            assert_eq!(greeg.status.code(), Some(2), "{command} {i}: {greeg:?}");
+            assert_eq!(
+                greeg.status.code(),
+                real.status.code(),
+                "{command} {i}: {greeg:?} against {real:?}"
+            );
+            assert_eq!(lines(&greeg.stdout), lines(&real.stdout), "{command} {i}");
+        }
+    }
+}

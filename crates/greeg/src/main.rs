@@ -1104,6 +1104,7 @@ fn run() -> Result<()> {
         eprintln!("greeg: args parsed at {:?} µs", stats::since_start_us());
     }
     let c = &cli.common;
+    verbs_out::set_quiet(c._no_messages);
     if c.capabilities {
         if std::env::args_os().len() != 2 {
             anyhow::bail!("--capabilities takes no other arguments");
@@ -2563,7 +2564,7 @@ fn render_footer(
     let complete = r.stats.total_hits > 0
         && ft.hits_shown == ft.hits_total
         && ft.files_shown == ft.files_total
-        && ft.skipped_binary + ft.binary_tails + ft.skipped_huge == 0
+        && ft.skipped_binary + ft.binary_tails + ft.skipped_huge + ft.skipped_unreadable == 0
         && ft.rung == greeg_query::Rung::Exact;
     if r.stats.total_hits == 0 {
         write!(w, "no hits")?;
@@ -2594,8 +2595,8 @@ fn render_footer(
     }
     // `skipped` only when non-zero, term by term: `skipped 1 binary, 0 huge`
     // spends five tokens saying nothing
-    if ft.skipped_binary + ft.binary_tails + ft.skipped_huge > 0 {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+    if ft.skipped_binary + ft.binary_tails + ft.skipped_huge + ft.skipped_unreadable > 0 {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
         if ft.skipped_binary > 0 {
             parts.push(format!("{} binary", ft.skipped_binary));
         }
@@ -2605,6 +2606,9 @@ fn render_footer(
         }
         if ft.skipped_huge > 0 {
             parts.push(format!("{} huge", ft.skipped_huge));
+        }
+        if ft.skipped_unreadable > 0 {
+            parts.push(format!("{} unreadable", ft.skipped_unreadable));
         }
         write!(w, " · skipped {}", parts.join(", "))?;
     }

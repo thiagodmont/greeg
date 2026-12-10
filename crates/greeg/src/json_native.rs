@@ -103,7 +103,10 @@ impl OutcomeRec {
             rung: o.rung.name(),
             total: o.total,
             shown: o.shown,
-            complete: o.complete() && o.capped.is_none() && !o.unchecked(),
+            complete: o.complete()
+                && o.capped.is_none()
+                && !o.unchecked()
+                && o.skipped_unreadable == 0,
             source: o.source,
             fresh: o.fresh,
             deferred: o.deferred,
@@ -202,6 +205,7 @@ struct SearchFooter<'a> {
     #[serde(skip_serializing_if = "is_zero")]
     binary_tails: usize,
     skipped_huge: usize,
+    skipped_unreadable: usize,
     rung_names: &'a [String],
     ignored_only: Option<(usize, usize)>,
     ignored_partial: bool,
@@ -373,6 +377,7 @@ pub(crate) fn search_footer(w: &mut dyn Write, r: &ScanResult, rep: &Report) -> 
             skipped_binary: ft.skipped_binary,
             binary_tails: ft.binary_tails,
             skipped_huge: ft.skipped_huge,
+            skipped_unreadable: ft.skipped_unreadable,
             rung_names,
             ignored_only: ft.ignored_only,
             ignored_partial: ft.ignored_partial,
@@ -434,6 +439,8 @@ struct DefFooter<'a> {
     no_grammar: Option<NoGrammarRec<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     skipped_huge: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// The first `shown` entries and `suggestions` near names.
@@ -459,6 +466,7 @@ pub(crate) fn defs(
             outcome: OutcomeRec::of(oc),
             no_grammar: NoGrammarRec::of(oc),
             skipped_huge: oc.skipped_huge,
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -481,6 +489,8 @@ struct ImplsFooter<'a> {
     no_grammar: Option<NoGrammarRec<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     skipped_huge: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 pub(crate) fn impls(
@@ -514,6 +524,7 @@ pub(crate) fn impls(
             outcome: OutcomeRec::of(oc),
             no_grammar: NoGrammarRec::of(oc),
             skipped_huge: oc.skipped_huge,
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -543,6 +554,8 @@ struct RefsFooter<'a> {
     no_grammar: Option<NoGrammarRec<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     skipped_huge: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// The first `defs` definitions; `shown` holds the hits shown, by file and
@@ -592,6 +605,7 @@ pub(crate) fn refs(
             outcome: OutcomeRec::of(oc),
             no_grammar: NoGrammarRec::of(oc),
             skipped_huge: oc.skipped_huge,
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -632,6 +646,8 @@ struct CallersFooter<'a> {
     no_grammar: Option<NoGrammarRec<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     skipped_huge: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 pub(crate) fn callers(
@@ -655,6 +671,7 @@ pub(crate) fn callers(
             outcome: OutcomeRec::of(oc),
             no_grammar: NoGrammarRec::of(oc),
             skipped_huge: oc.skipped_huge,
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -741,6 +758,8 @@ struct OutlineFooter<'a> {
     no_grammar: Option<NoGrammarRec<'a>>,
     #[serde(skip_serializing_if = "is_zero")]
     skipped_huge: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// The first `shown` symbols.
@@ -778,6 +797,7 @@ pub(crate) fn outline(
             outcome: OutcomeRec::answered(oc, shown == r.defs.len()),
             no_grammar: NoGrammarRec::of(oc),
             skipped_huge: oc.skipped_huge,
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -1023,6 +1043,8 @@ struct DiffFooter<'a> {
     unsearched: usize,
     elapsed_ms: f64,
     outcome: OutcomeRec,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// `impact --diff`: a `file` record per changed file, a `change` record per
@@ -1131,6 +1153,7 @@ pub(crate) fn impact_diff(
             unsearched: r.unsearched,
             elapsed_ms: r3(r.elapsed_ms),
             outcome: OutcomeRec::of(oc),
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
@@ -1177,6 +1200,8 @@ struct ImpactFooter<'a> {
     total_hits: usize,
     elapsed_ms: f64,
     outcome: OutcomeRec,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unreadable: usize,
 }
 
 /// The first `defs` definitions, `caps` files of each group (likely,
@@ -1216,6 +1241,7 @@ pub(crate) fn impact(
             total_hits: r.total_hits,
             elapsed_ms: r3(r.elapsed_ms),
             outcome: OutcomeRec::of(oc),
+            skipped_unreadable: oc.skipped_unreadable,
         },
     )
 }
