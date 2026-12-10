@@ -29,6 +29,7 @@ pub(crate) struct Selection<'a> {
     /// Root-relative positional paths; empty selects the whole root.
     paths: Vec<Vec<u8>>,
     overrides: Option<Override>,
+    exclude_files: Option<Override>,
     types: Option<Types>,
 }
 
@@ -43,6 +44,7 @@ impl<'a> Selection<'a> {
             }
             Some(ob.build()?)
         };
+        let exclude_files = crate::exclude_files_override(o)?;
         let types = if o.types.is_empty() && o.types_not.is_empty() {
             None
         } else {
@@ -52,6 +54,7 @@ impl<'a> Selection<'a> {
             o,
             paths,
             overrides,
+            exclude_files,
             types,
         })
     }
@@ -218,6 +221,11 @@ impl<'a> Selection<'a> {
     /// prune them; then the exclusion flags.
     pub(crate) fn selects(&self, rel: &[u8], flags: FileFlags) -> bool {
         if !crate::indexed::path_allowed(rel, &self.paths) {
+            return false;
+        }
+        if let Some(ov) = &self.exclude_files
+            && ov.matched(as_path(rel), false).is_ignore()
+        {
             return false;
         }
         let mut decided = false;

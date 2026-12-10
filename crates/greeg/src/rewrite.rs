@@ -474,6 +474,7 @@ fn rewrite_grep(words: &[String]) -> Result<GrepRewrite, String> {
     let (mut numbered, mut colored) = (false, false);
     let mut flags: Vec<String> = Vec::new();
     let (mut include, mut exclude) = (Vec::new(), Vec::new());
+    let mut exclude_files = Vec::new();
     let mut patterns = Vec::new();
     let mut positional = Vec::new();
     let mut after_dd = false;
@@ -554,7 +555,7 @@ fn rewrite_grep(words: &[String]) -> Result<GrepRewrite, String> {
                 "fixed-strings" => set_matcher('F')?,
                 "regexp" => patterns.push(v),
                 "include" => include.push(file_glob(&flag, &v)?),
-                "exclude" => exclude.push(format!("!{}", file_glob(&flag, &v)?)),
+                "exclude" => exclude_files.push(file_glob(&flag, &v)?),
                 "exclude-dir" => exclude.push(format!("!{}/", file_glob(&flag, &v)?)),
                 "after-context" | "before-context" | "context" => {
                     number(&flag, &v)?;
@@ -656,6 +657,10 @@ fn rewrite_grep(words: &[String]) -> Result<GrepRewrite, String> {
     let vcs = VCS_DIRS.iter().map(|d| format!("!{d}/"));
     for g in include.into_iter().chain(exclude).chain(vcs) {
         all.extend(["-g".to_string(), g]);
+    }
+    // grep's `--exclude` skips files only; a `-g '!GLOB'` would prune directories
+    for g in exclude_files {
+        all.extend(["--exclude-files".to_string(), g]);
     }
     Ok((greeg_words(all, pattern, positional, None)?, regex, reader))
 }
@@ -1534,7 +1539,11 @@ mod tests {
             ),
             (
                 "grep -r --exclude='*.lock' --include '*.ts' x",
-                format!("{g} -g '*.ts' -g '!*.lock' {v} -- x ."),
+                format!("{g} -g '*.ts' {v} --exclude-files '*.lock' -- x ."),
+            ),
+            (
+                "grep -rl --exclude='test*' needle .",
+                format!("{g} -l {v} --exclude-files 'test*' -- needle ."),
             ),
             ("grep -rn -e -dash .", format!("{g} {v} -- -dash .")),
             ("grep -rn def .", format!("{g} {v} -- def .")),
