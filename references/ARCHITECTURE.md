@@ -588,7 +588,13 @@ to keep it there.
   events, an event names a directory that is neither the root as given nor
   below it (a root spelled through `/System/Volumes/Data`, which FSEvents
   reports by its short name; the cookie's own directory is expected), or the
-  read passes its 40 ms cutoff, the stat pass below answers.
+  read passes its 40 ms cutoff, the stat pass below answers. A rename names
+  only the parent directory, so the check stats the known directories, as well
+  as the known files, below a directory whose entries moved, and lists again
+  each one that differs from its record.
+* **Gone directories**: both checks record a known directory they find gone
+  with a zeroed stamp and a recheck mark, so it is listed again with its
+  subdirectories when it returns, even unchanged.
 * **Everywhere else**: a parallel `lstat` of every known file, comparing its
   whole stamp (size, mtime, ctime, inode and device), plus each directory's
   mtime, ctime, inode and device to catch additions and deletions. The

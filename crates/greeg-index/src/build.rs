@@ -605,7 +605,8 @@ pub(crate) fn dir_rec((path_off, path_len): (u32, u16), stamp: &Stamp, listed_ns
     DirRec {
         path_off,
         path_len,
-        flags: if stamp.racy(listed_ns) {
+        // a gone directory has no stamp to trust: it is listed when it returns
+        flags: if *stamp == Stamp::default() || stamp.racy(listed_ns) {
             format::STAMP_RECHECK as u16
         } else {
             0
@@ -1871,6 +1872,14 @@ mod tests {
         assert!(back.racy_at(5_030_000_000, 5_030_000_000));
         assert_eq!(
             dir_rec((0, 0), &fine, 5_010_000_000).flags,
+            format::STAMP_RECHECK as u16
+        );
+    }
+
+    #[test]
+    fn a_gone_directory_keeps_its_recheck_mark() {
+        assert_eq!(
+            dir_rec((0, 0), &Stamp::default(), 5_010_000_000).flags,
             format::STAMP_RECHECK as u16
         );
     }

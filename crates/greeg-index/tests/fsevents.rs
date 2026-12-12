@@ -352,6 +352,43 @@ fn fsevents_finds_what_a_directory_stamp_hides() {
     }
     drop(held);
 
+    // a directory swapped in by rename keeps its path and the old listing
+    let t = tree();
+    fs::create_dir_all(t.root.join("a")).unwrap();
+    fs::create_dir_all(t.root.join("a.new")).unwrap();
+    fs::write(t.root.join("a/old.txt"), "old\n").unwrap();
+    fs::write(t.root.join("a.new/fresh.txt"), "fresh\n").unwrap();
+    settle();
+    build_index(&t);
+    fs::rename(t.root.join("a"), t.root.join("a.old")).unwrap();
+    fs::rename(t.root.join("a.new"), t.root.join("a")).unwrap();
+    let ch = check(&t, "swapped by rename");
+    assert!(
+        rels(ch.added.iter().map(|w| w.rel.clone())).contains(&"a/fresh.txt".to_string()),
+        "{ch:?}"
+    );
+
+    // a directory with a subdirectory moved out and back, with a check
+    // applied while it was out
+    let t = tree();
+    fs::create_dir_all(t.root.join("d/sub")).unwrap();
+    fs::write(t.root.join("d/y.txt"), "y\n").unwrap();
+    fs::write(t.root.join("d/sub/x.txt"), "x\n").unwrap();
+    settle();
+    build_index(&t);
+    let out = t.base.join("t.base");
+    fs::rename(t.root.join("d"), &out).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = check(&t, "moved out");
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    drop(idx);
+    fs::rename(&out, t.root.join("d")).unwrap();
+    let ch = check(&t, "moved back");
+    assert_eq!(
+        rels(ch.added.iter().map(|w| w.rel.clone())),
+        ["d/sub/x.txt", "d/y.txt"]
+    );
+
     // a directory listed too soon, named by an event though its stamp did not
     // move: within 20 ms of its change, which one of a few builds reaches
     let t = tree();
