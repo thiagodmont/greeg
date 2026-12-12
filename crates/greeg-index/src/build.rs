@@ -1474,6 +1474,7 @@ pub fn build_delta(
     files: &[WalkedFile],
     prev: &[u32],
     dirs: &[WalkedDir],
+    gone_dirs: &[Vec<u8>],
     dirs_listed_ns: i64,
     tomb: &RoaringBitmap,
 ) -> Result<Vec<u8>> {
@@ -1633,6 +1634,14 @@ pub fn build_delta(
     for d in dirs {
         let at = ft.intern(&d.rel);
         ft.dirs.push(dir_rec(at, &d.stamp, dirs_listed_ns));
+    }
+    // a directory found gone: a zeroed stamp that no sighting equals, marked
+    // so the next check lists it again whatever it finds
+    for rel in gone_dirs {
+        let at = ft.intern(rel);
+        let mut rec = dir_rec(at, &Stamp::default(), dirs_listed_ns);
+        rec.flags = format::STAMP_RECHECK as u16;
+        ft.dirs.push(rec);
     }
     let mut entries: Vec<(u32, u32, Vec<u8>)> = map
         .into_iter()
