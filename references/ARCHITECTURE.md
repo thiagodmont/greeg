@@ -645,9 +645,11 @@ files are added back. The cost is one directory listing per returning
 directory and per known subdirectory. A directory that stays away is not
 recorded twice: a record already zeroed and marked is no change, so repeated
 checks publish no new delta. The FSEvents check does not yet do this: its
-events name only the parent of a renamed directory, so a directory that
-leaves and returns between two FSEvents checks keeps its files missing until
-a stat check or a rebuild.
+events name only the parent of a renamed directory, so when a directory
+leaves and returns between two FSEvents checks, the files in its
+subdirectories stay missing until the index is rebuilt (`greeg index`). A
+stat check after the return does not restore them: the subdirectories'
+records still match, so it does not list them again.
 
 A known file that is no longer a regular file (replaced by a symlink, FIFO
 or device) counts as deleted, and added entries are indexed only when they
