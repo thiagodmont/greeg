@@ -954,3 +954,62 @@ fn an_unlisted_directory_is_listed_once_readable() {
     fresh::apply(&idx, &t.root, &ch).unwrap();
     assert!(Index::open(&t.dir).unwrap().unlisted_dirs().is_empty());
 }
+
+/// The latest record of each directory in `idx`, as `known` reads them.
+fn dir_recs(idx: &Index) -> std::collections::HashMap<Vec<u8>, greeg_index::format::DirRec> {
+    let mut dirs = std::collections::HashMap::new();
+    for (_, seg) in idx.segments() {
+        let fv = seg.files();
+        for d in fv.dirs() {
+            dirs.insert(fv.dir_path(d).to_vec(), *d);
+        }
+    }
+    dirs
+}
+
+#[test]
+fn a_directory_renamed_and_renamed_back_keeps_its_files() {
+    let t = empty_tmp();
+    let root = &t.root;
+    fs::create_dir_all(root.join("rn/one/deep")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("rn/one/a.txt"), "rn_alpha\n").unwrap();
+    fs::write(root.join("rn/one/deep/b.txt"), "rn_beta\n").unwrap();
+    settle(root);
+    build(root, &t.dir, &opts()).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+
+    fs::rename(root.join("rn/one"), root.join("rn/two")).unwrap();
+    // late enough that the check lists `rn` and `rn/two` outside their racy window
+    settle(root);
+    let ch = check(&idx, root);
+    let mut away = ch.gone_dirs.clone();
+    away.sort_unstable();
+    assert_eq!(away, [b"rn/one".to_vec(), b"rn/one/deep".to_vec()]);
+    fresh::apply(&idx, root, &ch).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let recs = dir_recs(&idx);
+    for gone in ["rn/one", "rn/one/deep"] {
+        let d = &recs[gone.as_bytes()];
+        assert_eq!(
+            (d.mtime_ns, d.ctime_ns, d.ino, d.dev),
+            (0, 0, 0, 0),
+            "{gone}"
+        );
+        assert!(d.recheck(), "{gone}");
+    }
+
+    // still away: nothing new to publish
+    let deltas = read_manifest(&t.dir).unwrap().deltas;
+    let again = check(&idx, root);
+    assert!(again.gone_dirs.is_empty());
+    assert!(again.is_empty());
+    fresh::apply(&idx, root, &again).unwrap();
+    assert_eq!(read_manifest(&t.dir).unwrap().deltas, deltas);
+
+    fs::rename(root.join("rn/two"), root.join("rn/one")).unwrap();
+    let ch = check(&idx, root);
+    let added: Vec<&str> = ch.added.iter().map(|w| text(&w.rel)).collect();
+    assert!(added.contains(&"rn/one/a.txt"), "{added:?}");
+    assert!(added.contains(&"rn/one/deep/b.txt"), "{added:?}");
+}

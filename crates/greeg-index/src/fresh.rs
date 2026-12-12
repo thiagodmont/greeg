@@ -43,6 +43,10 @@ pub struct Changes {
     pub added_dirs: Vec<WalkedDir>,
     /// existing dirs whose mtime moved (recorded so the next check is quiet)
     pub touched_dirs: Vec<WalkedDir>,
+    /// Known directories whose stat found them gone or no longer a
+    /// directory, those below a gone one included. `apply` records each with
+    /// a zeroed stamp marked for a recheck, so a return lists it again.
+    pub gone_dirs: Vec<Vec<u8>>,
     /// The skipped children of every directory listed again (`skipped.rs`).
     pub skipped: Vec<(Vec<u8>, skipped::Children)>,
     /// Why this change needs a full rebuild, when it does (`rebuild_reason`).
@@ -122,6 +126,7 @@ impl Changes {
             && self.added.is_empty()
             && self.added_dirs.is_empty()
             && self.touched_dirs.is_empty()
+            && self.gone_dirs.is_empty()
             && self.skipped.is_empty()
     }
     pub fn count(&self) -> usize {
@@ -496,10 +501,13 @@ fn check_stat_with(idx: &Index, root: &Path, lookup: Option<Lookup>, threads: us
     let no_ino = classify_all(&mut ch, idx.no_ino(), &k.files, st, k.files.len());
     let mut changed_dirs: Vec<(Vec<u8>, Stamp)> = Vec::new();
     for ((rel, old), s) in dirs.iter().zip(ds) {
-        if let Ok(Some(st)) = s
-            && (!st.same_dir(&old.0, no_ino) || old.1)
-        {
-            changed_dirs.push((rel.to_vec(), st))
+        match s {
+            Ok(Some(st)) if !st.same_dir(&old.0, no_ino) || old.1 => {
+                changed_dirs.push((rel.to_vec(), st))
+            }
+            // already recorded as gone: nothing new to publish
+            Ok(None) if !(old.1 && old.0 == Stamp::default()) => ch.gone_dirs.push(rel.to_vec()),
+            _ => {}
         }
     }
     let mut exhausted = false;
@@ -1203,7 +1211,17 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     // extraction runs outside the lock; only the publish is serialized
     // the check listed the directories after it began
     let listed_ns = ch.checked_ms as i64 * 1_000_000;
-    let body = build_delta(idx, root, first_id, &files, &prev, &dirs, listed_ns, &tomb)?;
+    let body = build_delta(
+        idx,
+        root,
+        first_id,
+        &files,
+        &prev,
+        &dirs,
+        &ch.gone_dirs,
+        listed_ns,
+        &tomb,
+    )?;
     // a delta built from bytes that failed their check is not published
     if idx.corrupt() {
         return Ok(0);
@@ -1591,6 +1609,10 @@ mod tests {
             assert!(!ch.added.iter().any(|f| below(&f.rel)), "{lookup:?}");
             assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
             assert!(!ch.touched_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
+            let mut away = ch.gone_dirs.clone();
+            away.sort_unstable();
+            assert_eq!(away, [b"pkg".to_vec(), b"pkg/deep".to_vec()], "{lookup:?}");
+            assert!(!ch.is_empty(), "{lookup:?}");
         }
         let _ = fs::remove_dir_all(&base);
     }
