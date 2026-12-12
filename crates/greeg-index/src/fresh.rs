@@ -155,28 +155,33 @@ struct Known<'a> {
     dirs: HashMap<&'a [u8], (Stamp, bool)>,
 }
 
+/// Known child names of one directory, kept apart by type: a path that
+/// changes between file and directory is a new entry of the other type.
+#[derive(Default)]
+struct Kids<'a> {
+    files: HashSet<&'a [u8]>,
+    dirs: HashSet<&'a [u8]>,
+}
+
 impl<'a> Known<'a> {
-    /// Known child names (files and dirs) of each directory in `dirs`, in one
-    /// pass over the file table.
-    fn children_of<'d>(
-        &self,
-        dirs: &'d [(Vec<u8>, Stamp)],
-    ) -> HashMap<&'d [u8], HashSet<&'a [u8]>> {
-        let mut out: HashMap<&'d [u8], HashSet<&'a [u8]>> = dirs
+    /// Known file names and directory names of each directory in `dirs`, in
+    /// one pass over the file table.
+    fn children_of<'d>(&self, dirs: &'d [(Vec<u8>, Stamp)]) -> HashMap<&'d [u8], Kids<'a>> {
+        let mut out: HashMap<&'d [u8], Kids<'a>> = dirs
             .iter()
-            .map(|(d, _)| (d.as_slice(), HashSet::new()))
+            .map(|(d, _)| (d.as_slice(), Kids::default()))
             .collect();
         for (_, r, _) in &self.files {
-            if let Some(set) = out.get_mut(parent_of(r)) {
-                set.insert(rel::file_name(r));
+            if let Some(kids) = out.get_mut(parent_of(r)) {
+                kids.files.insert(rel::file_name(r));
             }
         }
         for d in self.dirs.keys() {
             let name = rel::file_name(d);
             if !name.is_empty()
-                && let Some(set) = out.get_mut(parent_of(d))
+                && let Some(kids) = out.get_mut(parent_of(d))
             {
-                set.insert(name);
+                kids.dirs.insert(name);
             }
         }
         out
@@ -495,11 +500,16 @@ fn check_stat_with(idx: &Index, root: &Path, lookup: Option<Lookup>, threads: us
     ch.unreliable |= ds.iter().any(Result::is_err);
     let no_ino = classify_all(&mut ch, idx.no_ino(), &k.files, st, k.files.len());
     let mut changed_dirs: Vec<(Vec<u8>, Stamp)> = Vec::new();
+    let mut gone_dirs: HashSet<&[u8]> = HashSet::new();
     for ((rel, old), s) in dirs.iter().zip(ds) {
-        if let Ok(Some(st)) = s
-            && (!st.same_dir(&old.0, no_ino) || old.1)
-        {
-            changed_dirs.push((rel.to_vec(), st))
+        match s {
+            Ok(Some(st)) if !st.same_dir(&old.0, no_ino) || old.1 => {
+                changed_dirs.push((rel.to_vec(), st))
+            }
+            Ok(None) => {
+                gone_dirs.insert(rel);
+            }
+            _ => {}
         }
     }
     let mut exhausted = false;
@@ -508,7 +518,7 @@ fn check_stat_with(idx: &Index, root: &Path, lookup: Option<Lookup>, threads: us
         listable_again(root, tree, idx.unlisted_dirs(), &mut exhausted),
     );
     ch.unreliable |= exhausted;
-    relist_dirs(root, &k, &changed_dirs, &mut ch);
+    relist_dirs(root, &k, &changed_dirs, &gone_dirs, &mut ch);
     ch.ms = t.elapsed().as_secs_f64() * 1e3;
     ch
 }
@@ -609,7 +619,16 @@ fn add_dirs(changed_dirs: &mut Vec<(Vec<u8>, Stamp)>, again: Vec<(Vec<u8>, Stamp
 }
 
 /// Re-list changed directories to find additions (files and subdirectories).
-fn relist_dirs(root: &Path, k: &Known, changed_dirs: &[(Vec<u8>, Stamp)], ch: &mut Changes) {
+/// A listed directory is known only when a directory record has its path and
+/// `gone_dirs` (directories this check found gone or no longer a directory)
+/// lacks it; a listed file, only when a file record has its path.
+fn relist_dirs(
+    root: &Path,
+    k: &Known,
+    changed_dirs: &[(Vec<u8>, Stamp)],
+    gone_dirs: &HashSet<&[u8]>,
+    ch: &mut Changes,
+) {
     if changed_dirs.is_empty() {
         return;
     }
@@ -626,10 +645,17 @@ fn relist_dirs(root: &Path, k: &Known, changed_dirs: &[(Vec<u8>, Stamp)], ch: &m
         ch.unreliable |= lost;
         ch.skipped.push((dir.clone(), skipped));
         for (name, is_dir, stamp) in listed {
-            if known_kids.map(|s| s.contains(&name[..])).unwrap_or(false) {
+            let child_rel = rel::join(dir, &name);
+            let known = known_kids.is_some_and(|kids| {
+                if is_dir {
+                    kids.dirs.contains(&name[..]) && !gone_dirs.contains(child_rel.as_slice())
+                } else {
+                    kids.files.contains(&name[..])
+                }
+            });
+            if known {
                 continue;
             }
-            let child_rel = rel::join(dir, &name);
             if is_dir {
                 walk_new_dir(root, &child_rel, dir_id, ch);
             } else {
@@ -761,12 +787,16 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     // reports only the parent, so every known file below it is re-stat'd too
     let mut changed_dirs = Vec::new();
     let mut moved: HashSet<&[u8]> = HashSet::new();
+    let mut gone_dirs: HashSet<&[u8]> = HashSet::new();
     let mut on_way = tree::Dirs::default();
     for r in &rels {
         let Some((old, recheck)) = k.dirs.get(r.as_slice()) else {
             continue;
         };
         match tree.stat(r, &mut on_way) {
+            Ok(st) if !tree::is_dir(&st) => {
+                gone_dirs.insert(r.as_slice());
+            }
             Ok(st) => {
                 let st = Stamp::of_stat(&st);
                 // an event names the directory, but a racy listing's stamp may not show it
@@ -776,7 +806,9 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
                 }
             }
             Err(e) if !gone(&e) => ch.unreliable = true,
-            Err(_) => {}
+            Err(_) => {
+                gone_dirs.insert(r.as_slice());
+            }
         }
     }
     let under_moved = |rel: &[u8]| -> bool {
@@ -812,7 +844,7 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     );
     classify_all(&mut ch, idx.no_ino(), &files, st, k.files.len());
     add_dirs(&mut changed_dirs, again);
-    relist_dirs(root, &k, &changed_dirs, &mut ch);
+    relist_dirs(root, &k, &changed_dirs, &gone_dirs, &mut ch);
     ch.ms = t.elapsed().as_secs_f64() * 1e3;
     Some(ch)
 }

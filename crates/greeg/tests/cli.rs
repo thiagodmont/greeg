@@ -294,6 +294,30 @@ fn an_edit_is_visible_to_an_indexed_search() {
     );
 }
 
+/// A path that changes between file and directory is indexed as what it is
+/// now: the check finds the new entry under a name it already knew.
+#[test]
+fn a_path_that_changes_type_is_found_by_an_indexed_search() {
+    let f = empty_fixture();
+    w(&f.root.join("x/conf"), "needle_a\n");
+    w(&f.root.join("y/mod/inner.txt"), "needle_a\n");
+    f.indexed();
+    fs::remove_file(f.root.join("x/conf")).unwrap();
+    w(&f.root.join("x/conf/inner.txt"), "needle_b\n");
+    fs::remove_dir_all(f.root.join("y/mod")).unwrap();
+    w(&f.root.join("y/mod"), "needle_b\n");
+    let args = ["-l", "--no-ladder", "needle_b"];
+    let o = f.run(&args);
+    let plain = f.run(&["-l", "--no-ladder", "--no-index", "needle_b"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(o.status.code(), plain.status.code());
+    assert_eq!(o.stdout, plain.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "x/conf/inner.txt\ny/mod\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // footer contract
 // ---------------------------------------------------------------------------
