@@ -617,7 +617,10 @@ to keep it there.
 * **Files held open (macOS)**: macOS posts the content-modified event when a
   file is closed, not when it is written, so the FSEvents check does not see
   text a process writes to a file it keeps open. Three bounds limit that:
-  a file named on the command line is stat'd before the index answers; every
+  a file named on the command line is stat'd before the index answers (when
+  only that stat finds it changed, the detached step after the answer is
+  `greeg index --refresh --stat-pass`, which runs the stat pass and publishes
+  it, so a later search that does not name the file finds its text); every
   FSEvents check also stats the files the delta segments hold, whether or not
   an event names their directory; and under `--fresh auto` the stat pass
   answers in place of the event check once the last stat pass is more than

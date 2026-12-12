@@ -3778,7 +3778,7 @@ fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
     f.indexed();
     settle(&f.root);
     let mut writer = Command::new("sh")
-        .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 30"])
+        .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 60"])
         .current_dir(&f.root)
         .spawn()
         .expect("start the writer");
@@ -3793,14 +3793,54 @@ fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
         "GREEG_DEBUG_FSEVENTS_CUTOFF_MS",
         std::ffi::OsStr::new("2000"),
     )];
+    let layout = greeg_index::format_dir(&f.index);
+    let deltas = || greeg_index::read_manifest(&layout).unwrap().deltas;
+    let before = deltas();
     let o = f.run_env(
         &["--fresh", "fsevents", "-c", "needle_open", "ho/log.txt"],
         &cutoff,
     );
-    let _ = writer.kill();
-    let _ = writer.wait();
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ho/log.txt:1");
+    // the detached stat refresh publishes it while the writer still holds it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while deltas() == before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let unnamed = f.run_env(&["--fresh", "fsevents", "-c", "needle_open"], &cutoff);
+    let running = writer.try_wait().unwrap().is_none();
+    let _ = writer.kill();
+    let _ = writer.wait();
+    assert!(running, "the writer held the file open throughout");
+    assert!(deltas() > before, "the detached refresh published nothing");
+    assert_eq!(unnamed.status.code(), Some(0), "{unnamed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&unnamed.stdout).trim(),
+        "ho/log.txt:1"
+    );
+}
+
+/// `greeg index --refresh --stat-pass`, the detached step of a search that
+/// named a changed file, publishes what the stat pass finds; the flag is
+/// internal and needs `--refresh`.
+#[test]
+fn index_refresh_with_the_stat_pass_publishes_a_change() {
+    let f = fixture();
+    filler(&f);
+    f.indexed();
+    let layout = greeg_index::format_dir(&f.index);
+    let deltas = || greeg_index::read_manifest(&layout).unwrap().deltas;
+    let before = deltas();
+    w(&f.root.join("src/util.rs"), "pub fn needle_stat() {}\n");
+    let o = f.run(&["index", "--refresh", "--stat-pass"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(deltas(), before + 1);
+
+    let alone = f.run(&["index", "--stat-pass"]);
+    assert_ne!(alone.status.code(), Some(0), "{alone:?}");
+    let help = greeg().args(["index", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("stat-pass"));
 }
 
 /// `--explain` shows the age of the last stat pass when the event check

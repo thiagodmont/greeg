@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Queued background work: (root, index dir, what). A full build wins over
-/// the others when more than one is queued.
+/// the others when more than one is queued (`queued_over`).
 static PENDING_BUILD: Mutex<Option<(PathBuf, PathBuf, Queued)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +37,30 @@ enum Queued {
     Symbols,
     /// The detached delta publish of an answer-first query.
     Refresh,
+    /// A refresh that runs the stat pass whatever the index's usual check: a
+    /// named file changed without an event, which the event check misses.
+    StatRefresh,
+}
+
+/// What stays queued when `next` is queued over `queued`: a build over
+/// everything, a symbols build over a refresh, a stat refresh over a plain one.
+fn queued_over(queued: Option<Queued>, next: Queued) -> Queued {
+    use Queued::*;
+    match (queued, next) {
+        (Some(Build), _) => Build,
+        (Some(Symbols), Refresh | StatRefresh) => Symbols,
+        (Some(StatRefresh), Refresh) => StatRefresh,
+        (_, next) => next,
+    }
+}
+
+/// Queue `what` for `root`, unless work that wins over it is queued already.
+fn queue(root: &Path, dir: &Path, what: Queued) {
+    if let Ok(mut g) = PENDING_BUILD.lock()
+        && queued_over(g.as_ref().map(|(_, _, q)| *q), what) == what
+    {
+        *g = Some((root.to_path_buf(), dir.to_path_buf(), what));
+    }
 }
 
 /// Queue a background build; it is started by `flush_pending_build` after the
@@ -48,9 +72,7 @@ pub fn spawn_build(root: &Path, dir: &Path) {
         return;
     }
     note_failed_build(root, dir);
-    if let Ok(mut g) = PENDING_BUILD.lock() {
-        *g = Some((root.to_path_buf(), dir.to_path_buf(), Queued::Build));
-    }
+    queue(root, dir, Queued::Build);
 }
 
 /// Queue a build that adds the symbols an index at phase 1 lacks.
@@ -59,11 +81,7 @@ fn spawn_symbols(root: &Path, dir: &Path) {
         return;
     }
     note_failed_build(root, dir);
-    if let Ok(mut g) = PENDING_BUILD.lock()
-        && !matches!(&*g, Some((_, _, Queued::Build)))
-    {
-        *g = Some((root.to_path_buf(), dir.to_path_buf(), Queued::Symbols));
-    }
+    queue(root, dir, Queued::Symbols);
 }
 
 /// Say once, on stderr, that the last background build failed: searches
@@ -122,16 +140,19 @@ fn backing_off(root: &Path, dir: &Path) -> bool {
 
 /// Queue a detached `greeg index --refresh`: this query
 /// answered around the changed files itself, and the delta is published after
-/// the output so an edit never delays the search that follows it.
-pub fn spawn_refresh(root: &Path, dir: &Path) {
+/// the output so an edit never delays the search that follows it. With
+/// `stat_pass`, the refresh runs the stat pass (`--stat-pass`): a named file
+/// changed without an event, and the event check would not publish it.
+pub fn spawn_refresh(root: &Path, dir: &Path, stat_pass: bool) {
     if !persist::allowed() {
         return;
     }
-    if let Ok(mut g) = PENDING_BUILD.lock()
-        && !matches!(&*g, Some((_, _, Queued::Build | Queued::Symbols)))
-    {
-        *g = Some((root.to_path_buf(), dir.to_path_buf(), Queued::Refresh));
-    }
+    let what = if stat_pass {
+        Queued::StatRefresh
+    } else {
+        Queued::Refresh
+    };
+    queue(root, dir, what);
 }
 
 /// Start the queued build or refresh, if any (call once, after output is flushed).
@@ -148,17 +169,37 @@ pub fn flush_pending_build() {
     {
         return;
     }
-    spawn_build_now(&root, &dir, what == Queued::Refresh);
+    spawn_build_now(&root, &dir, what);
 }
 
-/// Spawn `greeg index --root ROOT [--refresh]` detached, unless the same work
-/// is already running: a held `BUILDING` marker, or for a refresh a held
-/// `REFRESHING` one (a running full build also makes a refresh pointless).
-pub fn spawn_build_now(root: &Path, dir: &Path, refresh: bool) {
+/// The arguments of the detached `greeg index` that does `what`.
+fn index_args(root: &Path, dir: &Path, what: Queued) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "index".into(),
+        "--root".into(),
+        root.into(),
+        "--index-dir".into(),
+        dir.into(),
+        "--quiet".into(),
+    ];
+    match what {
+        Queued::Build | Queued::Symbols => {}
+        Queued::Refresh => args.push("--refresh".into()),
+        Queued::StatRefresh => args.extend(["--refresh".into(), "--stat-pass".into()]),
+    }
+    args
+}
+
+/// Spawn `greeg index --root ROOT [--refresh [--stat-pass]]` detached, unless
+/// the same work is already running: a held `BUILDING` marker, or for a
+/// refresh a held `REFRESHING` one (a running full build also makes a refresh
+/// pointless).
+fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     use greeg_index::lock::{Work, marker_held};
     if !persist::allowed() {
         return;
     }
+    let refresh = matches!(what, Queued::Refresh | Queued::StatRefresh);
     let _ = greeg_index::create_private_dir(dir);
     if marker_held(dir, Work::Build) || refresh && marker_held(dir, Work::Refresh) {
         return;
@@ -179,15 +220,7 @@ pub fn spawn_build_now(root: &Path, dir: &Path, refresh: bool) {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("index")
-        .arg("--root")
-        .arg(&root_abs)
-        .arg("--index-dir")
-        .arg(&dir_abs)
-        .arg("--quiet");
-    if refresh {
-        cmd.arg("--refresh");
-    }
+    cmd.args(index_args(&root_abs, &dir_abs, what));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -201,26 +234,27 @@ pub fn spawn_build_now(root: &Path, dir: &Path, refresh: bool) {
 
 /// The detached step of an answer-first query (`greeg index --refresh`): run
 /// the freshness check and publish the delta, or queue a full
-/// build when the change set is past the inline threshold. One refresher at
+/// build when the change set is past the inline threshold. With `stat_pass`
+/// the check is the stat pass, whatever the index would pick. One refresher at
 /// a time per index: the one that holds the `REFRESHING` marker.
-pub fn refresh_now(root: &Path, dir: &Path, threads: usize) -> Result<()> {
+pub fn refresh_now(root: &Path, dir: &Path, threads: usize, stat_pass: bool) -> Result<()> {
     let Some(_marker) = greeg_index::lock::take_marker(dir, greeg_index::lock::Work::Refresh)?
     else {
         return Ok(());
     };
-    refresh_inner(root, dir, threads)
+    refresh_inner(root, dir, threads, stat_pass)
 }
 
-fn refresh_inner(root: &Path, dir: &Path, threads: usize) -> Result<()> {
+fn refresh_inner(root: &Path, dir: &Path, threads: usize, stat_pass: bool) -> Result<()> {
     let Ok(idx) = Index::open(dir) else {
         return Ok(()); // no index: the query queued a build
     };
     if !idx.built_for(root) {
         drop(idx);
-        spawn_build_now(root, dir, false);
+        spawn_build_now(root, dir, Queued::Build);
         return Ok(());
     }
-    let mode = fresh::explicit_mode(&idx);
+    let mode = refresh_mode(stat_pass, fresh::explicit_mode(&idx));
     let Some(ch) = fresh::check(&idx, root, mode, threads.clamp(1, 4)) else {
         return Ok(());
     };
@@ -229,11 +263,17 @@ fn refresh_inner(root: &Path, dir: &Path, threads: usize) -> Result<()> {
     }
     if fresh::needs_rebuild(&idx, &ch) {
         drop(idx);
-        spawn_build_now(root, dir, false);
+        spawn_build_now(root, dir, Queued::Build);
         return Ok(());
     }
     fresh::apply(&idx, root, &ch).context("apply delta")?;
     Ok(())
+}
+
+/// The check a detached refresh runs: the stat pass when asked for, else
+/// the index's `usual` one.
+fn refresh_mode(stat_pass: bool, usual: Fresh) -> Fresh {
+    if stat_pass { Fresh::Stat } else { usual }
 }
 
 /// The snapshot this process last opened through `open_fresh`, so
@@ -581,6 +621,10 @@ pub fn open_for_graph(o: &Options, threads: usize) -> Result<Opened> {
 thread_local! {
     /// The working-tree checks `open_fresh_with` ran on this thread.
     pub(crate) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The refresh `open_fresh_with` last queued on this thread.
+    static QUEUED: std::cell::Cell<Option<Queued>> = const { std::cell::Cell::new(None) };
+    /// Drop what the check found, as an event check that saw no event would.
+    static HIDE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `open_fresh` with a hook run between the freshness check and the delta
@@ -651,10 +695,18 @@ fn open_fresh_with(
         let Some(mut ch) = fresh::check(&idx, &o.root, mode, stat_threads) else {
             break;
         };
+        #[cfg(test)]
+        if HIDE_CHECK.with(|h| h.get()) {
+            ch.modified.clear();
+            ch.added.clear();
+            ch.deleted.clear();
+        }
         // a file named on the command line may be held open by a writer, which
         // moves its stamp without an event: it is stat'd whatever the method
         let named: Vec<Vec<u8>> = o.paths.iter().filter_map(|p| rel_of(&o.root, p)).collect();
+        let checked = ch.modified.len();
         fresh::stat_named(&idx, &o.root, &named, &mut ch);
+        let named_changed = ch.modified.len() > checked;
         #[cfg(test)]
         CHECKS.with(|c| c.set(c.get() + 1));
         fresh_method = ch.method;
@@ -678,7 +730,16 @@ fn open_fresh_with(
             break;
         }
         if defer {
-            spawn_refresh(&o.root, &dir);
+            // the event check may not see what only the named stat found
+            spawn_refresh(&o.root, &dir, named_changed);
+            #[cfg(test)]
+            QUEUED.with(|q| {
+                q.set(Some(if named_changed {
+                    Queued::StatRefresh
+                } else {
+                    Queued::Refresh
+                }))
+            });
             pending = Some(ch);
             break;
         }
@@ -1483,6 +1544,11 @@ mod tests {
             "a file already listed is not added twice"
         );
 
+        // the check sees no change, as the event check does not: only the
+        // named-file stat finds it
+        let deltas = read_manifest(&dir).unwrap().deltas;
+        HIDE_CHECK.with(|h| h.set(true));
+        QUEUED.with(|q| q.set(None));
         let op = open_fresh_deferred(&o, 1).unwrap().expect("index opened");
         let pending = op.pending.expect("the change is deferred");
         assert!(
@@ -1491,10 +1557,101 @@ mod tests {
                 .iter()
                 .any(|(_, w)| w.rel == b"src/log.txt")
         );
+        assert_eq!(
+            QUEUED.with(|q| q.get()),
+            Some(Queued::StatRefresh),
+            "the detached refresh runs the stat pass"
+        );
+        assert_eq!(
+            read_manifest(&dir).unwrap().deltas,
+            deltas,
+            "nothing is published before the answer"
+        );
         let r = crate::scan(&o).unwrap();
         assert_eq!(r.stats.total_hits, 1);
+
+        // a change the check found itself queues the plain refresh
+        HIDE_CHECK.with(|h| h.set(false));
+        QUEUED.with(|q| q.set(None));
+        let unnamed = Options {
+            paths: vec![],
+            ..o.clone()
+        };
+        let op = open_fresh_deferred(&unnamed, 1)
+            .unwrap()
+            .expect("index opened");
+        assert!(op.pending.is_some());
+        assert_eq!(QUEUED.with(|q| q.get()), Some(Queued::Refresh));
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas);
+
+        // the detached stat refresh publishes it: a search that does not name
+        // the file finds it from the index
+        refresh_now(&root, &dir, 1, true).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas + 1);
+        HIDE_CHECK.with(|h| h.set(true));
+        let r = crate::scan(&unnamed);
+        HIDE_CHECK.with(|h| h.set(false));
+        let r = r.unwrap();
+        assert_eq!(r.stats.total_hits, 1);
+        assert_eq!(r.files.len(), 1);
+        assert!(r.files[0].file_id.is_some(), "read from the index");
+        // the queued refresh must not leak into other tests as a real spawn
+        let _ = PENDING_BUILD.lock().unwrap().take();
         drop(f);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A build wins over every refresh, and a stat refresh over a plain one,
+    /// whichever was queued first.
+    #[test]
+    fn a_stat_refresh_is_not_replaced_by_a_plain_one() {
+        use Queued::*;
+        assert_eq!(queued_over(Some(StatRefresh), Refresh), StatRefresh);
+        assert_eq!(queued_over(Some(Refresh), StatRefresh), StatRefresh);
+        assert_eq!(queued_over(Some(Build), StatRefresh), Build);
+        assert_eq!(queued_over(Some(Symbols), StatRefresh), Symbols);
+        assert_eq!(queued_over(Some(StatRefresh), Symbols), Symbols);
+        assert_eq!(queued_over(None, StatRefresh), StatRefresh);
+    }
+
+    /// Only a stat refresh asks the detached `greeg index` for the stat pass.
+    #[test]
+    fn only_a_stat_refresh_passes_stat_pass() {
+        let args = |what| -> Vec<String> {
+            index_args(Path::new("/r"), Path::new("/d"), what)
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        let stat = args(Queued::StatRefresh);
+        let at = stat.iter().position(|a| a == "--refresh").unwrap();
+        assert_eq!(stat[at + 1..], ["--stat-pass"]);
+        assert_eq!(
+            args(Queued::Refresh),
+            [
+                "index",
+                "--root",
+                "/r",
+                "--index-dir",
+                "/d",
+                "--quiet",
+                "--refresh"
+            ]
+        );
+        assert_eq!(
+            args(Queued::Build),
+            ["index", "--root", "/r", "--index-dir", "/d", "--quiet"]
+        );
+    }
+
+    /// A stat refresh runs the stat pass even where the index would use
+    /// events; a plain refresh keeps the index's own check.
+    #[test]
+    fn a_stat_refresh_runs_the_stat_pass_over_events() {
+        assert_eq!(refresh_mode(true, Fresh::FsEvents), Fresh::Stat);
+        assert_eq!(refresh_mode(true, Fresh::Stat), Fresh::Stat);
+        assert_eq!(refresh_mode(false, Fresh::FsEvents), Fresh::FsEvents);
+        assert_eq!(refresh_mode(false, Fresh::Stat), Fresh::Stat);
     }
 
     /// A snapshot found corrupt is retired by the rebuild it queues, like any
@@ -1775,7 +1932,7 @@ mod tests {
         );
 
         // the detached step
-        refresh_now(&root, &dir, 1).unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
         let r = crate::scan(&o).unwrap();
         assert_eq!(r.stats.fresh_deferred, 0);
@@ -1958,7 +2115,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(root.join("src/main.rs"), "fn main() { zeta_new(); }\n").unwrap();
         fs::write(root.join("src/new.rs"), "fn zeta_other() {}\n").unwrap();
-        refresh_now(&root, &dir, 1).unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
 
         let o = Options {
@@ -2059,7 +2216,7 @@ mod tests {
         owner.lock().unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         owner.set_modified(old).unwrap();
-        refresh_now(&root, &dir, 1).unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(
             read_manifest(&dir).unwrap().deltas,
             0,
@@ -2069,11 +2226,11 @@ mod tests {
         // the owner died: its marker stays, young, but nobody holds it
         drop(owner);
         fs::write(&marker, "flock 1\n").unwrap();
-        refresh_now(&root, &dir, 1).unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
         assert!(!marker.exists(), "released after the publish");
         // nothing pending: a second refresh publishes nothing and releases again
-        refresh_now(&root, &dir, 1).unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
         assert!(!marker.exists());
         let _ = fs::remove_dir_all(&base);
