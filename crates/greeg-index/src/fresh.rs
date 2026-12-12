@@ -619,9 +619,10 @@ fn add_dirs(changed_dirs: &mut Vec<(Vec<u8>, Stamp)>, again: Vec<(Vec<u8>, Stamp
 }
 
 /// Re-list changed directories to find additions (files and subdirectories).
-/// A listed directory is known only when a directory record has its path and
-/// `gone_dirs` (directories this check found gone or no longer a directory)
-/// lacks it; a listed file, only when a file record has its path.
+/// A listed directory is known when a directory record has its path; a listed
+/// file, when a file record has its path. A known directory in `gone_dirs`
+/// (directories this check found gone or no longer a directory) was replaced
+/// while the check ran, and makes the check unreliable.
 fn relist_dirs(
     root: &Path,
     k: &Known,
@@ -648,12 +649,15 @@ fn relist_dirs(
             let child_rel = rel::join(dir, &name);
             let known = known_kids.is_some_and(|kids| {
                 if is_dir {
-                    kids.dirs.contains(&name[..]) && !gone_dirs.contains(child_rel.as_slice())
+                    kids.dirs.contains(&name[..])
                 } else {
                     kids.files.contains(&name[..])
                 }
             });
             if known {
+                // the stat pass may have kept its old files live: walking it
+                // would add them a second time
+                ch.unreliable |= is_dir && gone_dirs.contains(child_rel.as_slice());
                 continue;
             }
             if is_dir {
@@ -1624,6 +1628,56 @@ mod tests {
             assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
             assert!(!ch.touched_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A known directory gone at its stat and listed again was replaced
+    /// while the check ran: the check publishes nothing rather than walk it
+    /// as new beside its still-live files.
+    #[test]
+    fn a_directory_gone_then_listed_again_makes_the_check_unreliable() {
+        let (base, root, dir) = tree("gone-relisted");
+        fs::create_dir_all(root.join("d/sub")).unwrap();
+        fs::write(root.join("d/g.txt"), "g\n").unwrap();
+        fs::write(root.join("d/sub/f.txt"), "f\n").unwrap();
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            phase1_only: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let idx = Index::open(&dir).unwrap();
+        let k = known(&idx);
+        let changed_dirs = [(Vec::new(), Stamp::default())];
+        let below = |rel: &[u8]| rel.starts_with(b"d/");
+
+        let mut ch = Changes::default();
+        relist_dirs(
+            &root,
+            &k,
+            &changed_dirs,
+            &HashSet::from([&b"d"[..]]),
+            &mut ch,
+        );
+        assert!(ch.unreliable);
+        assert!(!ch.added.iter().any(|f| below(&f.rel)));
+        assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)));
+        assert_eq!(apply(&idx, &root, &ch).unwrap(), 0);
+        let after = Index::open(&dir).unwrap();
+        for rel in ["d/g.txt", "d/sub/f.txt"] {
+            let live = after
+                .live_files()
+                .filter(|(_, r, _)| *r == rel.as_bytes())
+                .count();
+            assert_eq!(live, 1, "{rel}");
+        }
+
+        let mut ch = Changes::default();
+        relist_dirs(&root, &k, &changed_dirs, &HashSet::new(), &mut ch);
+        assert!(!ch.unreliable);
+        assert!(!ch.added.iter().any(|f| below(&f.rel)));
+        assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)));
         let _ = fs::remove_dir_all(&base);
     }
 
