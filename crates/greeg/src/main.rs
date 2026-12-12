@@ -1062,20 +1062,18 @@ fn join_patterns(pats: &[String], fixed: bool) -> (String, bool) {
     }
     let alts: Vec<String> = pats
         .iter()
-        .map(|p| format!("(?:{})", if fixed { regex_escape(p) } else { p.clone() }))
+        .map(|p| {
+            format!(
+                "(?:{})",
+                if fixed {
+                    greeg_index::plan::escape(p)
+                } else {
+                    p.clone()
+                }
+            )
+        })
         .collect();
     (alts.join("|"), false)
-}
-
-fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if !c.is_alphanumeric() && c != '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Rendering choices that live outside `Options`.
@@ -1106,6 +1104,7 @@ fn run() -> Result<()> {
         eprintln!("greeg: args parsed at {:?} µs", stats::since_start_us());
     }
     let c = &cli.common;
+    verbs_out::set_quiet(c._no_messages);
     if c.capabilities {
         if std::env::args_os().len() != 2 {
             anyhow::bail!("--capabilities takes no other arguments");
@@ -2565,7 +2564,7 @@ fn render_footer(
     let complete = r.stats.total_hits > 0
         && ft.hits_shown == ft.hits_total
         && ft.files_shown == ft.files_total
-        && ft.skipped_binary + ft.binary_tails + ft.skipped_huge == 0
+        && ft.skipped_binary + ft.binary_tails + ft.skipped_huge + ft.skipped_unreadable == 0
         && ft.rung == greeg_query::Rung::Exact;
     if r.stats.total_hits == 0 {
         write!(w, "no hits")?;
@@ -2596,8 +2595,8 @@ fn render_footer(
     }
     // `skipped` only when non-zero, term by term: `skipped 1 binary, 0 huge`
     // spends five tokens saying nothing
-    if ft.skipped_binary + ft.binary_tails + ft.skipped_huge > 0 {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+    if ft.skipped_binary + ft.binary_tails + ft.skipped_huge + ft.skipped_unreadable > 0 {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
         if ft.skipped_binary > 0 {
             parts.push(format!("{} binary", ft.skipped_binary));
         }
@@ -2607,6 +2606,9 @@ fn render_footer(
         }
         if ft.skipped_huge > 0 {
             parts.push(format!("{} huge", ft.skipped_huge));
+        }
+        if ft.skipped_unreadable > 0 {
+            parts.push(format!("{} unreadable", ft.skipped_unreadable));
         }
         write!(w, " · skipped {}", parts.join(", "))?;
     }
@@ -3116,6 +3118,16 @@ mod tests {
             join_patterns(&["a.b".into(), "-x".into()], true),
             (r"(?:a\.b)|(?:\-x)".into(), false)
         );
+        assert_eq!(
+            join_patterns(&["Vec<u8>".into(), "zzz".into()], true),
+            ("(?:Vec<u8>)|(?:zzz)".into(), false)
+        );
+        for lit in ["<", ">", "->", "=>", "Vec<u8>", "a—b", "→", " ", "\t"] {
+            let (joined, fixed) = join_patterns(&[lit.into(), "zzz".into()], true);
+            assert!(!fixed);
+            greeg_index::plan::plan(&joined, false, false)
+                .unwrap_or_else(|e| panic!("{lit:?}: {e}"));
+        }
     }
 
     #[test]

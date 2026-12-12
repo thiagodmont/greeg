@@ -402,10 +402,15 @@ pub fn flatten(q: Q) -> Q {
     }
 }
 
+/// Escape a literal so it matches itself inside a larger regex.
+pub fn escape(literal: &str) -> String {
+    regex_syntax::escape(literal)
+}
+
 /// Plan a gram query for a pattern. `fixed` = literal string, `casei` = -i.
 pub fn plan(pattern: &str, fixed: bool, casei: bool) -> Result<Q> {
     let pat = if fixed {
-        regex_syntax::escape(pattern)
+        escape(pattern)
     } else {
         pattern.to_string()
     };
@@ -518,6 +523,29 @@ pub fn word_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_matches_regex_syntax() {
+        assert_eq!(escape("a.b"), r"a\.b");
+        assert_eq!(escape("->"), r"\->");
+    }
+
+    #[test]
+    fn escaped_literals_join_into_a_working_regex() {
+        let lits = ["<", ">", "->", "=>", "<=", "Vec<u8>", "a—b", "→", " ", "\t"];
+        for lit in lits {
+            let joined = format!("(?:{})|(?:zzz)", escape(lit));
+            let re = regex::Regex::new(&joined).unwrap_or_else(|e| panic!("{lit:?}: {e}"));
+            assert!(re.is_match(lit), "{lit:?} should match itself");
+            let hay = format!("x{lit}y");
+            let m = re.find(&hay).unwrap_or_else(|| panic!("{lit:?} not found"));
+            assert_eq!((m.start(), m.end()), (1, 1 + lit.len()), "{lit:?}");
+            if lit != " " {
+                assert!(!re.is_match("word only"), "{lit:?} over-matches");
+            }
+        }
+    }
+
     fn grams(q: &Q) -> usize {
         match q {
             Q::Gram(_) => 1,

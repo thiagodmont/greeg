@@ -57,6 +57,8 @@ pub struct DefResult {
     pub suggestions: Vec<String>,
     /// Selected files over `--max-filesize` that no definition rule read.
     pub skipped_huge: usize,
+    /// Selected files that no definition rule could read.
+    pub skipped_unreadable: usize,
 }
 
 /// The live, selected files the index flagged `HUGE` (it holds no symbols for
@@ -614,8 +616,9 @@ pub fn def(
             so.use_index = false;
             so.matching = crate::MatchingPolicy::Exact;
             if !so.paths.is_empty() {
-                let (found, _, _, huge) = scan_defs(&so, name, want_kind)?;
-                res.skipped_huge += huge;
+                let (found, _, _, skipped) = scan_defs(&so, name, want_kind)?;
+                res.skipped_huge += skipped.huge;
+                res.skipped_unreadable += skipped.unreadable;
                 res.total += found.len();
                 entries.extend(found);
             }
@@ -706,8 +709,9 @@ pub fn def(
         return Ok(res);
     }
     // scan fallback: definition hits by regex
-    let (mut entries, rung, source, huge) = scan_defs(o, name, want_kind)?;
-    res.skipped_huge = huge;
+    let (mut entries, rung, source, skipped) = scan_defs(o, name, want_kind)?;
+    res.skipped_huge = skipped.huge;
+    res.skipped_unreadable = skipped.unreadable;
     res.source = source;
     res.rung = rung;
     res.total = entries.len();
@@ -728,14 +732,52 @@ pub fn def(
     Ok(res)
 }
 
+/// Refine every file of `r`, largest first from a shared queue, so a big file
+/// never starts last and no file is left with a placeholder kind.
+fn refine_all_largest_first(r: &mut ScanResult, threads: usize) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let t = Instant::now();
+    let mut order: Vec<usize> = (0..r.files.len())
+        .filter(|&i| !r.files[i].refined)
+        .collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(r.files[i].searched));
+    let slots: Vec<Mutex<&mut crate::FileResult>> = r.files.iter_mut().map(Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads.clamp(1, order.len().max(1)) {
+            sc.spawn(|| {
+                while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut f = slots[i].lock().unwrap_or_else(|e| e.into_inner());
+                    crate::refine_file(&mut f);
+                    // the hits keep their own text: free the source now, so
+                    // refining every file never holds them all at once
+                    f.src = None;
+                }
+            });
+        }
+    });
+    drop(slots);
+    r.stats.refine_ms += t.elapsed().as_secs_f64() * 1e3;
+}
+
+/// Files a scan did not read.
+struct Skipped {
+    /// Over `--max-filesize`.
+    huge: usize,
+    /// Could not be opened or read, or lie in a directory that could not be listed.
+    unreadable: usize,
+}
+
 /// Definitions of `name` found by a scan, unsorted, with the rung and source
-/// that answered, and the files over `--max-filesize`. Files the index would
-/// extract symbols from are parsed; the definition rules answer for the rest.
+/// that answered, and the files it did not read. Files the index would extract
+/// symbols from are parsed; the definition rules answer for the rest.
+/// Used by the scan fallback and by indexed `def` for skipped or huge files.
 fn scan_defs(
     o: &Options,
     name: &str,
     want_kind: Option<DefKind>,
-) -> Result<(Vec<DefEntry>, Rung, &'static str, usize)> {
+) -> Result<(Vec<DefEntry>, Rung, &'static str, Skipped)> {
     let exact = scan_defs_pass(o, name, want_kind, crate::MatchingPolicy::Exact)?;
     if !exact.0.is_empty() || o.matching != crate::MatchingPolicy::Discover {
         return Ok(exact);
@@ -802,7 +844,7 @@ fn scan_defs_pass(
     name: &str,
     want_kind: Option<DefKind>,
     policy: crate::MatchingPolicy,
-) -> Result<(Vec<DefEntry>, Rung, &'static str, usize)> {
+) -> Result<(Vec<DefEntry>, Rung, &'static str, Skipped)> {
     let mut so = o.clone();
     // hidden files hold no symbols: the verbs scan for --hidden
     so.use_index &= !o.hidden;
@@ -882,6 +924,12 @@ fn scan_defs_pass(
         .take(200)
         .collect();
     crate::refine(&mut r, &idxs);
+    let threads = if o.threads == 0 {
+        crate::default_threads()
+    } else {
+        o.threads
+    };
+    refine_all_largest_first(&mut r, threads);
     let source = if r.stats.source == "index" {
         "index (phase 1)"
     } else {
@@ -911,7 +959,11 @@ fn scan_defs_pass(
                     h.match_end,
                 ),
             };
-            if let Some(wk) = want_kind
+            // a file that was never refined has no kinds to compare: keep its
+            // hits as `fn`. A refined file's hit without a definition still
+            // answers to the filter.
+            if f.refined
+                && let Some(wk) = want_kind
                 && wk != kind
             {
                 continue;
@@ -942,7 +994,11 @@ fn scan_defs_pass(
             });
         }
     }
-    Ok((entries, rung, source, r.stats.skipped_huge))
+    let skipped = Skipped {
+        huge: r.stats.skipped_huge,
+        unreadable: r.stats.unreadable.len(),
+    };
+    Ok((entries, rung, source, skipped))
 }
 
 /// The text of a hit's match, when it lies within the hit's line.
@@ -1251,6 +1307,8 @@ pub struct ImplsResult {
     pub elapsed_ms: f64,
     /// Files over `--max-filesize` that the type-position scan did not read.
     pub skipped_huge: usize,
+    /// Files the type-position scan could not read.
+    pub skipped_unreadable: usize,
 }
 
 /// Definitions whose parsed supertypes include `name`, read from the files
@@ -1500,8 +1558,10 @@ pub fn impls(o: &Options, name: &str) -> Result<ImplsResult> {
     };
     let mut extras = Vec::new();
     let mut skipped_huge = 0;
+    let mut skipped_unreadable = 0;
     if let Some(mut r) = scanned {
         skipped_huge = r.stats.skipped_huge;
+        skipped_unreadable = r.stats.unreadable.len();
         if source == "scan" {
             direct = implementors_of(&mut r.files, name, o.all, threads);
             direct_total = direct.len();
@@ -1584,6 +1644,7 @@ pub fn impls(o: &Options, name: &str) -> Result<ImplsResult> {
         fresh,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         skipped_huge,
+        skipped_unreadable,
     })
 }
 

@@ -1074,6 +1074,7 @@ pub(crate) fn try_index(
     }
     let mut files: Vec<FileResult> = found.into_iter().map(|(_, f)| f).collect();
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    cx.stats.check_exhausted()?;
     crate::finish_stats(&mut stats, &files, o, cx.stats, t0);
     if idx.corrupt() || greeg_index::integrity::failed() {
         // bytes the build did not write were read: nothing above is trusted
@@ -1171,6 +1172,7 @@ impl Stream<'_> {
             anyhow::bail!(crate::INCOMPLETE);
         }
         r?;
+        self.acc.check_exhausted()?;
         crate::finish_acc(&mut stats, self.acc, self.t0);
         Ok(Ok(ScanResult {
             opts: o.clone(),

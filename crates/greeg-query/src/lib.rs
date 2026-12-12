@@ -544,6 +544,9 @@ pub struct Stats {
     /// Files searched only up to a NUL past their first 64 KiB.
     pub binary_tails: usize,
     pub skipped_huge: usize,
+    /// Files that could not be opened or read and directories that could not
+    /// be listed, in path order.
+    pub unreadable: Vec<Unreadable>,
     pub demoted_files: usize,
     pub demoted_hits: usize,
     pub minified_hits: usize,
@@ -1766,17 +1769,24 @@ pub(crate) fn process_file(
     }
     buf.clear();
     let t_read = Instant::now();
-    let f = match below {
-        Some((tree, sub)) => tree.open_file(sub).ok()?,
-        None => fs::File::open(path).ok()?,
+    let opened = open_retrying(&rel, || match below {
+        Some((tree, sub)) => tree.open_file(sub),
+        None => fs::File::open(path),
+    });
+    let f = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            cx.stats.fail(&rel, &e);
+            return None;
+        }
     };
-    let first_block_binary = {
+    let read = (|| -> io::Result<bool> {
         use std::io::Read;
         // read at most max_filesize + 1 so oversized files are detected without a stat
         let limit = o.max_filesize.saturating_add(1);
         // the first block, plus a UTF-8 BOM, decides whether the file is binary
         let probe = limit.min(BINARY_PROBE as u64 + 3);
-        (&f).take(probe).read_to_end(buf).ok()?;
+        (&f).take(probe).read_to_end(buf)?;
         let utf16 = matches!(Encoding::sniff(buf), Encoding::Utf16Le | Encoding::Utf16Be);
         let bom = if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
             3
@@ -1785,9 +1795,16 @@ pub(crate) fn process_file(
         };
         let binary = !utf16 && text_extent(&buf[bom..]).is_none();
         if !binary && buf.len() as u64 == probe {
-            (&f).take(limit - probe).read_to_end(buf).ok()?;
+            (&f).take(limit - probe).read_to_end(buf)?;
         }
-        binary
+        Ok(binary)
+    })();
+    let first_block_binary = match read {
+        Ok(binary) => binary,
+        Err(e) => {
+            cx.stats.fail(&rel, &e);
+            return None;
+        }
     };
     cx.stats
         .read_ns
@@ -2427,6 +2444,128 @@ pub fn refine_each(r: &mut ScanResult, mut each: impl FnMut(&mut FileResult)) {
     }
 }
 
+/// A path a query could not open, read or list, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// Root-relative path bytes (`greeg_index::rel`).
+    pub rel: Vec<u8>,
+    /// The system's message, as `Permission denied (os error 13)`.
+    pub reason: String,
+    /// The resource it ran out of, when that is the failure.
+    exhausted: Option<&'static str>,
+}
+
+impl Unreadable {
+    pub fn new(rel: &[u8], reason: &str) -> Unreadable {
+        Unreadable {
+            rel: rel.to_vec(),
+            reason: reason.to_string(),
+            exhausted: None,
+        }
+    }
+}
+
+/// The error the system gave, when a walk wrapped it with the path it met it at.
+fn system_error(e: &io::Error) -> &io::Error {
+    let mut e = e;
+    while e.raw_os_error().is_none()
+        && let Some(inner) = e
+            .get_ref()
+            .and_then(|g| std::error::Error::source(g))
+            .and_then(|s| s.downcast_ref::<io::Error>())
+    {
+        e = inner;
+    }
+    e
+}
+
+/// What `e`, an exhaustion error, ran out of.
+fn resource(e: &io::Error) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::EMFILE) => "open files (EMFILE)",
+        Some(libc::ENFILE) => "open files system-wide (ENFILE)",
+        _ => "memory (ENOMEM)",
+    }
+}
+
+/// The I/O failures in a walk error, each with the path it names.
+fn walk_failures<'e>(
+    err: &'e ignore::Error,
+    path: Option<&'e Path>,
+    out: &mut Vec<(Option<&'e Path>, &'e io::Error)>,
+) {
+    match err {
+        ignore::Error::Partial(all) => all.iter().for_each(|e| walk_failures(e, path, out)),
+        ignore::Error::WithLineNumber { err, .. } | ignore::Error::WithDepth { err, .. } => {
+            walk_failures(err, path, out)
+        }
+        ignore::Error::WithPath { path, err } => walk_failures(err, Some(path), out),
+        ignore::Error::Io(e) => out.push((path, e)),
+        _ => {}
+    }
+}
+
+/// Open a file, once more when the system is out of descriptors.
+fn open_retrying(rel: &[u8], open: impl Fn() -> io::Result<fs::File>) -> io::Result<fs::File> {
+    let attempt = || {
+        #[cfg(test)]
+        if let Some(e) = open_failure(rel) {
+            return Err(e);
+        }
+        let _ = rel;
+        open()
+    };
+    match attempt() {
+        Err(e) if greeg_index::build::exhausted(&e) => {
+            std::thread::sleep(Duration::from_millis(20));
+            attempt()
+        }
+        r => r,
+    }
+}
+
+/// An open failure tests inject, by the file's name.
+#[cfg(test)]
+fn open_failure(rel: &[u8]) -> Option<io::Error> {
+    let raw = match greeg_index::rel::file_name(rel) {
+        b"emfile-read.txt" => libc::EMFILE,
+        b"eacces-read.txt" => libc::EACCES,
+        _ => return None,
+    };
+    Some(io::Error::from_raw_os_error(raw))
+}
+
+/// What the queries of this run could not read, kept for the caller to print
+/// once: a relaxed search reads the same tree again.
+static UNREADABLE: Mutex<std::collections::BTreeMap<Vec<u8>, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Remember the failures of an answer's scan for `take_unreadable`.
+fn note_unreadable(stats: &Stats) {
+    let mut seen = UNREADABLE.lock().unwrap();
+    for u in &stats.unreadable {
+        seen.entry(u.rel.clone())
+            .or_insert_with(|| u.reason.clone());
+    }
+}
+
+/// The first `limit` unreadable paths in path order, with how many more
+/// there are; empties the record.
+pub fn take_unreadable(limit: usize) -> (Vec<Unreadable>, usize) {
+    let all = std::mem::take(&mut *UNREADABLE.lock().unwrap());
+    let more = all.len().saturating_sub(limit);
+    let shown = all
+        .into_iter()
+        .take(limit)
+        .map(|(rel, reason)| Unreadable {
+            rel,
+            reason,
+            exhausted: None,
+        })
+        .collect();
+    (shown, more)
+}
+
 #[derive(Default)]
 pub(crate) struct StatsAcc {
     pub(crate) searched: AtomicUsize,
@@ -2434,6 +2573,10 @@ pub(crate) struct StatsAcc {
     pub(crate) binary: AtomicUsize,
     pub(crate) binary_tails: AtomicUsize,
     pub(crate) huge: AtomicUsize,
+    /// Paths that could not be read, and the first failure from running out
+    /// of descriptors or memory, which fails the query.
+    unreadable: Mutex<Vec<Unreadable>>,
+    exhausted: Mutex<Option<Unreadable>>,
     pub(crate) walked: AtomicUsize,
     pub(crate) matched: AtomicUsize,
     /// Matched lines of files where none had a requested kind.
@@ -2444,6 +2587,61 @@ pub(crate) struct StatsAcc {
 }
 
 impl StatsAcc {
+    /// Note that `rel` could not be opened, read or listed. A path that
+    /// vanished since it was listed is not a failure.
+    pub(crate) fn fail(&self, rel: &[u8], e: &io::Error) {
+        let e = system_error(e);
+        if e.kind() == io::ErrorKind::NotFound {
+            return;
+        }
+        // An indexed file that has since become a symlink or a directory is
+        // refused by `Tree`; a scan skips such entries without a word, so the
+        // index path does too.
+        let replaced = matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+            || (e.raw_os_error().is_none() && e.to_string() == "not a regular file");
+        if replaced {
+            return;
+        }
+        let failure = Unreadable {
+            rel: rel.to_vec(),
+            reason: e.to_string(),
+            exhausted: greeg_index::build::exhausted(e).then(|| resource(e)),
+        };
+        if failure.exhausted.is_some() {
+            self.exhausted.lock().unwrap().get_or_insert(failure);
+        } else {
+            self.unreadable.lock().unwrap().push(failure);
+        }
+    }
+
+    /// Drop the unreadable paths noted so far; the exhaustion record stays.
+    pub(crate) fn forget_unreadable(&self) {
+        self.unreadable.lock().unwrap().clear();
+    }
+
+    /// Note the failures a walk met.
+    pub(crate) fn fail_walk(&self, root: &Path, err: &ignore::Error) {
+        let mut found = Vec::new();
+        walk_failures(err, None, &mut found);
+        for (path, e) in found {
+            self.fail(&greeg_index::rel::of(root, path.unwrap_or(root)), e);
+        }
+    }
+
+    /// Fail the query if it ran out of descriptors or memory: what it read
+    /// is then not what is there.
+    pub(crate) fn check_exhausted(&self) -> Result<()> {
+        match &*self.exhausted.lock().unwrap() {
+            Some(f) => anyhow::bail!(
+                "{}: {}: ran out of {} while searching, so the answer would miss files; raise the limit (`ulimit -n`) and retry",
+                greeg_index::rel::key(&f.rel),
+                f.reason,
+                f.exhausted.unwrap_or("resources")
+            ),
+            None => Ok(()),
+        }
+    }
+
     /// Add the time `other` spent, not its counts: the same files read again.
     pub(crate) fn add_times(&self, other: &StatsAcc) {
         for (to, from) in [
@@ -2550,6 +2748,8 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
             }
         }
     };
+    // the scan reads every path the declined index attempt failed on again
+    acc.forget_unreadable();
     let root = &o.root;
     // what the walk finds below a root is read without following a symlink;
     // a root itself, named on the command line, is resolved as given
@@ -2566,6 +2766,7 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
             ..Default::default()
         };
         let mut r = scan_streamed(&cx, threads, bounds, bases, sink, stats)?;
+        acc.check_exhausted()?;
         finish_acc(&mut r.stats, &acc, t0);
         return Ok(r);
     }
@@ -2600,8 +2801,12 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
         let cx = &cx;
         let bounds = *bounds;
         Box::new(move |entry| {
-            let Ok(e) = entry else {
-                return ignore::WalkState::Continue;
+            let e = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    cx.stats.fail_walk(root, &err);
+                    return ignore::WalkState::Continue;
+                }
             };
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 return ignore::WalkState::Continue;
@@ -2643,6 +2848,7 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
             ignore::WalkState::Continue
         })
     });
+    acc.check_exhausted()?;
     let mut files = out.into_inner().unwrap();
     if refills(&files) {
         refill(&cx, &mut files);
@@ -2736,7 +2942,14 @@ fn scan_streamed(
             let stopped = &stopped;
             sc.spawn(move || {
                 let mut batch = Vec::with_capacity(ordered::CHUNK);
-                for e in wb.build().flatten() {
+                for e in wb.build() {
+                    let e = match e {
+                        Ok(e) => e,
+                        Err(err) => {
+                            cx.stats.fail_walk(&o.root, &err);
+                            continue;
+                        }
+                    };
                     if stopped.load(Relaxed) {
                         return;
                     }
@@ -2769,8 +2982,12 @@ fn scan_streamed(
             let found = &found;
             let found_at = &found_at;
             Box::new(move |entry| {
-                let Ok(e) = entry else {
-                    return ignore::WalkState::Continue;
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        cx.stats.fail_walk(&o.root, &err);
+                        return ignore::WalkState::Continue;
+                    }
                 };
                 if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     return ignore::WalkState::Continue;
@@ -2851,6 +3068,9 @@ pub(crate) fn finish_acc(stats: &mut Stats, acc: &StatsAcc, t0: Instant) {
     stats.skipped_binary = acc.binary.load(Relaxed);
     stats.binary_tails = acc.binary_tails.load(Relaxed);
     stats.skipped_huge = acc.huge.load(Relaxed);
+    let mut unreadable = acc.unreadable.lock().unwrap().clone();
+    unreadable.sort_by(|a, b| a.rel.cmp(&b.rel));
+    stats.unreadable = unreadable;
     stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     stats.cpu_read_ms = acc.read_ns.load(Relaxed) as f64 / 1e6;
     stats.cpu_search_ms = acc.search_ns.load(Relaxed) as f64 / 1e6;
@@ -2860,17 +3080,6 @@ pub(crate) fn finish_acc(stats: &mut Stats, acc: &StatsAcc, t0: Instant) {
 /// Is the pattern a bare identifier (so name-based rungs apply)?
 fn is_plain_word(p: &str) -> bool {
     !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-pub(crate) fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        if !c.is_alphanumeric() && c != '_' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Does the path argument look like a glob (`*`, `?`, `[`)?
@@ -2903,6 +3112,12 @@ pub fn normalize_paths(o: &Options) -> Option<Options> {
 /// `sink` in path order, and the result holds the counts, no files. Used for
 /// `--budget 0`, whose answer is every match.
 pub fn scan_streamed_exact(o: &Options, sink: FileSink) -> Result<ScanResult> {
+    let r = scan_streamed_once(o, sink)?;
+    note_unreadable(&r.stats);
+    Ok(r)
+}
+
+fn scan_streamed_once(o: &Options, sink: FileSink) -> Result<ScanResult> {
     let normalized = normalize_paths(o);
     let o = normalized.as_ref().unwrap_or(o);
     if let Some(p) = o.paths.iter().find(|p| !p.exists()) {
@@ -2913,6 +3128,12 @@ pub fn scan_streamed_exact(o: &Options, sink: FileSink) -> Result<ScanResult> {
 
 /// Search under the selected policy; only discovery may climb the escalation ladder.
 pub fn scan(o: &Options) -> Result<ScanResult> {
+    let r = scan_ladder(o)?;
+    note_unreadable(&r.stats);
+    Ok(r)
+}
+
+fn scan_ladder(o: &Options) -> Result<ScanResult> {
     let normalized = normalize_paths(o);
     let o = normalized.as_ref().unwrap_or(o);
     if let Some(p) = o.paths.iter().find(|p| !p.exists()) {
@@ -3018,7 +3239,7 @@ pub fn scan(o: &Options) -> Result<ScanResult> {
             let mut o2 = o.clone();
             o2.pattern = alts
                 .iter()
-                .map(|a| regex_escape(a))
+                .map(|a| greeg_index::plan::escape(a))
                 .collect::<Vec<_>>()
                 .join("|");
             o2.fixed_strings = false;
@@ -3959,6 +4180,40 @@ mod tests {
         // directories written with the build can read as touched until a query records them
         indexed::open_fresh(&o, 1).unwrap().expect("index opened");
         (base, o)
+    }
+
+    fn scan_dir_with(name: &str, file: &str) -> Options {
+        let root = std::env::temp_dir().join(format!("greeg-query-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("ok.txt"), "needle\n").unwrap();
+        fs::write(root.join(file), "needle\n").unwrap();
+        Options {
+            pattern: "needle".into(),
+            root: root.clone(),
+            paths: vec![root],
+            use_index: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn running_out_of_descriptors_fails_the_scan() {
+        let o = scan_dir_with("emfile", "emfile-read.txt");
+        let e = scan(&o).unwrap_err().to_string();
+        assert!(e.contains("emfile-read.txt"), "{e}");
+        assert!(e.contains("open files (EMFILE)"), "{e}");
+        let _ = fs::remove_dir_all(&o.root);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_counted_and_the_scan_goes_on() {
+        let o = scan_dir_with("eacces", "eacces-read.txt");
+        let r = scan(&o).unwrap();
+        assert_eq!(r.stats.unreadable.len(), 1);
+        assert_eq!(r.stats.unreadable[0].rel, b"eacces-read.txt");
+        assert_eq!(r.stats.files_matched, 1);
+        let _ = fs::remove_dir_all(&o.root);
     }
 
     #[test]
