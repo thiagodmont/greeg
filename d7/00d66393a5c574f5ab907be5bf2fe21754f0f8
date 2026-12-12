@@ -1,0 +1,43 @@
+crates/greeg-index/src/fresh.rs
+  s_80e8bca5897e02::t_d620439d8b04ec 147-158,768-774,782-785,787-796,866-867,871,910-915,943-985,1227,1270-1273,1276,1294-1296,1394-1396,1453-1461
+crates/greeg-index/src/lib.rs
+  s_3adaa9f280cd7f::t_9208604c70411e 145-150
+crates/greeg-index/tests/fsevents.rs
+  s_3adaa9f280cd7f::t_72955b5676b9bd 10,255-354
+crates/greeg-index/tests/layout.rs
+  s_3adaa9f280cd7f::t_36c77c66960311 167
+crates/greeg-query/src/indexed.rs
+  s_3adaa9f280cd7f::t_c0b9fae2920465 439-440,651,654-657,708-713,721,745,1418-1499
+crates/greeg-query/src/lib.rs
+  s_3adaa9f280cd7f::t_f74a3587b3c234 573-575,3252-3256,3269,3274
+crates/greeg/src/explain.rs
+  s_3adaa9f280cd7f::t_2a29150583c2ec 56-67,119-121,123
+crates/greeg/tests/cli.rs
+  s_3adaa9f280cd7f::t_fd23eb0834921a 3769-3830
+references/ARCHITECTURE.md
+  s_3adaa9f280cd7f::t_d6533a54343e6e 617-628
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d700d66393a5c574f5ab907be5bf2fe21754f0f8",
+  "prompts": {},
+  "sessions": {
+    "s_3adaa9f280cd7f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2a498058-cc2f-41dc-9e8e-4fca427e0ce6",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    },
+    "s_80e8bca5897e02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6080b7c9-b3ae-40d5-bf0c-cab091c7d388",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
