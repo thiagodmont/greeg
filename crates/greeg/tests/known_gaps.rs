@@ -2672,6 +2672,170 @@ fn outline_honors_a_lowered_max_filesize_under_the_index_cap_in_both_backends() 
     assert_eq!(seen[0], seen[1]);
 }
 
+const KIND_ENUM: &str = "pub enum Kind {\n    Round,\n    Flat { sides: u32 },\n}\n";
+
+/// (path, line, kind, container) of every `def` record, sorted.
+fn def_places(o: &Output) -> Vec<(String, u64, String, String)> {
+    let mut v: Vec<_> = json_records(o, "def")
+        .iter()
+        .map(|d| {
+            (
+                d["path"]["text"].as_str().unwrap_or_default().to_string(),
+                d["line"].as_u64().unwrap_or(0),
+                d["kind"].as_str().unwrap_or_default().to_string(),
+                d["container"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn scan_def_finds_an_enum_variant() {
+    let f = Fixture::new(&[("src/kind.rs", KIND_ENUM)]);
+    let scanned = f.scan(&["def", "Round", "--json=greeg"]);
+    assert_eq!(scanned.status.code(), Some(0), "{}", stdout(&scanned));
+    let defs = json_records(&scanned, "def");
+    assert_eq!(defs.len(), 1, "{}", stdout(&scanned));
+    assert_eq!(defs[0]["path"]["text"], "src/kind.rs");
+    assert_eq!(defs[0]["line"], 2);
+    assert_eq!(defs[0]["container"], "Kind");
+    let indexed = f.indexed().run(&["def", "Round", "--json=greeg"]);
+    assert_eq!(defs[0]["kind"], json_records(&indexed, "def")[0]["kind"]);
+}
+
+#[test]
+fn scan_def_filters_extracted_symbols_by_their_kind() {
+    let f = Fixture::new(&[("src/kind.rs", KIND_ENUM)]);
+    let none = f.scan(&["def", "Round", "--def-kind", "struct", "--json=greeg"]);
+    assert!(json_records(&none, "def").is_empty(), "{}", stdout(&none));
+    let one = f.scan(&["def", "Kind", "--def-kind", "enum", "--json=greeg"]);
+    assert_eq!(json_records(&one, "def").len(), 1, "{}", stdout(&one));
+}
+
+#[test]
+fn scan_def_matches_the_index_on_extracted_names() {
+    let f = Fixture::new(&[
+        (
+            "shapes.rs",
+            "pub enum Kind {\n    Round,\n    Flat { sides: u32 },\n}\npub struct Shape {\n    pub width: u32,\n    height: u32,\n}\n",
+        ),
+        (
+            "config.py",
+            "class Config:\n    retries = 3\n    label: str = \"x\"\n\nlimit: int = 10\ndouble = lambda x: x * 2\n\ndef configure(\n    a,\n    b,\n):\n    return a\n",
+        ),
+        (
+            "emitter.ts",
+            "export interface Emitter {\n  on(event: string): void;\n  title: string;\n}\nexport abstract class Base {\n  abstract run(): void;\n  count = 0;\n  emit(event: string, payload = defaults()) {\n    return payload;\n  }\n}\n",
+        ),
+        (
+            "points.kt",
+            "class Point(val x: Int, var y: Int) {\n    constructor(v: Int) : this(v, v)\n}\nclass Wide(\n    val a: Int,\n    val b: Int,\n)\n",
+        ),
+    ]);
+    f.indexed();
+    for file in ["shapes.rs", "config.py", "emitter.ts", "points.kt"] {
+        let outline = f.run(&["outline", file, "--json=greeg"]);
+        let mut names: Vec<String> = json_records(&outline, "symbol")
+            .iter()
+            .map(|s| s["name"].as_str().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        assert!(!names.is_empty(), "{file}: {}", stdout(&outline));
+        for name in names {
+            let args = ["def", &name, "--json=greeg", "--budget", "0"];
+            let (indexed, scanned) = (def_places(&f.run(&args)), def_places(&f.scan(&args)));
+            assert!(!indexed.is_empty(), "{file} {name}");
+            assert_eq!(scanned, indexed, "{file} {name}: scan vs index");
+        }
+    }
+}
+
+#[test]
+fn scan_def_relaxed_rung_reports_the_extracted_symbol() {
+    let f = Fixture::new(&[
+        ("a.rs", "struct LoadConfig {}\n"),
+        ("b.rs", "fn caller() { load_config_x(); }\n"),
+    ]);
+    let o = f.scan(&[
+        "def",
+        "loadconfig",
+        "--matching",
+        "discover",
+        "--json=greeg",
+    ]);
+    assert_eq!(
+        footer(&o)["outcome"]["rung"],
+        "case-insensitive",
+        "{}",
+        stdout(&o)
+    );
+    let defs = json_records(&o, "def");
+    assert_eq!(defs.len(), 1, "{}", stdout(&o));
+    assert_eq!(defs[0]["name"], "LoadConfig");
+}
+
+/// 250 files defining a `pub` `LoadConfig`, which only the extractor flags as exported.
+fn relaxed_rung_def_over_250_files() -> Fixture {
+    let f = Fixture::new(&[]);
+    for i in 0..250 {
+        w(
+            &f.root.join(format!("src/f{i:03}.rs")),
+            "pub struct LoadConfig {}\n",
+        );
+    }
+    f
+}
+
+const RELAXED_DEF_ARGS: &[&str] = &[
+    "def",
+    "loadconfig",
+    "--matching",
+    "discover",
+    "--budget",
+    "0",
+    "--json=greeg",
+];
+
+#[test]
+fn scan_def_relaxed_rung_parses_at_most_200_files() {
+    let f = relaxed_rung_def_over_250_files();
+    let o = f.scan(RELAXED_DEF_ARGS);
+    assert_eq!(
+        footer(&o)["outcome"]["rung"],
+        "case-insensitive",
+        "{}",
+        stdout(&o)
+    );
+    let defs = json_records(&o, "def");
+    let parsed = defs
+        .iter()
+        .filter(|d| {
+            d["flags"]
+                .as_array()
+                .is_some_and(|f| f.contains(&"exported".into()))
+        })
+        .count();
+    assert_eq!((defs.len(), parsed), (250, 200), "{}", stdout(&o));
+}
+
+#[test]
+fn scan_def_relaxed_rung_names_files_past_the_parse_limit_as_written() {
+    let f = relaxed_rung_def_over_250_files();
+    let o = f.scan(RELAXED_DEF_ARGS);
+    let defs = json_records(&o, "def");
+    let names: std::collections::BTreeSet<_> = defs.iter().map(|d| d["name"].to_string()).collect();
+    assert_eq!(defs.len(), 250, "{}", stdout(&o));
+    assert_eq!(
+        names,
+        ["\"LoadConfig\"".to_string()].into(),
+        "{}",
+        stdout(&o)
+    );
+}
+
 #[test]
 fn a_scan_refines_every_file_so_a_kind_filter_keeps_all_definitions() {
     let files: Vec<(String, &str)> = (0..250)
