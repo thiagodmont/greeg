@@ -5,7 +5,7 @@
 
 use crate::{
     Ctx, DefSummary, FileResult, Hit, HitKind, Mode, Options, Rung, ScanResult, Stats,
-    kind_by_context, process_file,
+    kind_by_context,
 };
 use anyhow::{Context, Result};
 use greeg_index::format::{NONE, SymRec};
@@ -951,8 +951,9 @@ pub(crate) fn try_index(
     // candidate `i`, verified: its result when it matched
     let verify_as = |again: bool,
                      (searcher, buf): &mut (grep_searcher::Searcher, Vec<u8>),
-                     i: usize|
-     -> Option<FileResult> {
+                     i: usize,
+                     mut put: Option<&mut dyn FnMut(FileResult, crate::Part)>|
+     -> Option<(FileResult, crate::Part)> {
         let (cx, cx_scan) = if again {
             (&refill.0, &refill.1)
         } else {
@@ -981,19 +982,9 @@ pub(crate) fn try_index(
                 classify_at(idx, fid, syms, lang, src, ms, me, ls).0
             }
         });
-        if let Some(mut fr) = process_file(
-            if changed || use_spans && spans.is_none() {
-                cx_scan
-            } else {
-                cx
-            },
-            &path,
-            rel.to_vec(),
-            Some((tree, rel)),
-            searcher,
-            buf,
-            by_index.as_ref().map(|f| f as crate::SpanKindOf),
-        ) {
+        // a part dropped by the kind filter is not sent: the first sent is first
+        let sent = std::cell::Cell::new(false);
+        let finish = |fr: &mut FileResult, buf: &[u8]| {
             if !changed {
                 fr.file_id = Some(*id);
             }
@@ -1002,7 +993,7 @@ pub(crate) fn try_index(
             }
             let t = Instant::now();
             if spans.is_some() {
-                classify_from_index(idx, *id, &mut fr, o, buf);
+                classify_from_index(idx, *id, fr, o, buf);
             }
             // PageRank term of the prior: 0.8 was the
             // placeholder; an edited file keeps its rank, a new one is neutral
@@ -1021,12 +1012,42 @@ pub(crate) fn try_index(
             cx.stats
                 .classify_ns
                 .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-            (!fr.hits.is_empty()).then_some(fr)
+        };
+        let streaming = put.is_some();
+        let mut part_put = |mut fr: FileResult, mut part: crate::Part, src: &[u8]| {
+            finish(&mut fr, src);
+            if fr.hits.is_empty() {
+                return;
+            }
+            part.first = !sent.replace(true);
+            if let Some(put) = put.as_mut() {
+                put(fr, part);
+            }
+        };
+        if let Some((mut fr, mut part)) = crate::process_file_parts(
+            if changed || use_spans && spans.is_none() {
+                cx_scan
+            } else {
+                cx
+            },
+            &path,
+            rel.to_vec(),
+            Some((tree, rel)),
+            searcher,
+            buf,
+            by_index.as_ref().map(|f| f as crate::SpanKindOf),
+            streaming.then_some(&mut part_put as &mut crate::PartPut),
+        ) {
+            finish(&mut fr, buf);
+            part.first = !sent.get();
+            (!fr.hits.is_empty()).then_some((fr, part))
         } else {
             None
         }
     };
-    let verify = |st: &mut (grep_searcher::Searcher, Vec<u8>), i: usize| verify_as(false, st, i);
+    let verify = |st: &mut (grep_searcher::Searcher, Vec<u8>), i: usize| {
+        verify_as(false, st, i, None).map(|(f, _)| f)
+    };
     if let Some(sink) = sink {
         let order = stream_order(&entries, &display_rel);
         let run = Stream {
@@ -1036,7 +1057,16 @@ pub(crate) fn try_index(
             acc: cx.stats,
             t0,
         };
-        return run.go(&order, reader, verify, sink, stats, related_index);
+        let verify_parts =
+            |st: &mut (grep_searcher::Searcher, Vec<u8>),
+             i: usize,
+             put: &mut dyn FnMut((FileResult, crate::Part))| {
+                let mut part = |f, p| put((f, p));
+                if let Some(last) = verify_as(false, st, i, Some(&mut part)) {
+                    put(last);
+                }
+            };
+        return run.go(&order, reader, verify_parts, sink, stats, related_index);
     }
     let out: Mutex<Vec<(usize, FileResult)>> = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
@@ -1065,7 +1095,7 @@ pub(crate) fn try_index(
         let mut r = reader();
         for (i, f) in &mut found {
             if f.dropped.is_some()
-                && let Some(again) = verify_as(true, &mut r, *i)
+                && let Some((again, _)) = verify_as(true, &mut r, *i, None)
             {
                 *f = again;
             }
@@ -1124,7 +1154,7 @@ impl Stream<'_> {
         &self,
         order: &[usize],
         reader: impl Fn() -> S + Sync,
-        verify: impl Fn(&mut S, usize) -> Option<FileResult> + Sync,
+        verify: impl Fn(&mut S, usize, &mut dyn FnMut((FileResult, crate::Part))) + Sync,
         sink: crate::FileSink,
         mut stats: Stats,
         related_index: Vec<(String, usize)>,
@@ -1144,21 +1174,21 @@ impl Stream<'_> {
         };
         let failed = || idx.corrupt() || greeg_index::integrity::failed();
         let (mut emitted, mut stopped) = (0usize, false);
-        let r = crate::ordered::run(
+        let r = crate::ordered::run_parts(
             order.iter().copied(),
             self.threads,
             self.threads * 4,
             &AtomicBool::new(false),
             reader,
             verify,
-            &mut |fr| {
+            &mut |(fr, part)| {
                 if failed() || injected(emitted) {
                     stopped = true;
                     anyhow::bail!("an index component failed its check");
                 }
-                crate::add_file_stats(&mut stats, &fr, o);
-                emitted += 1;
-                sink(fr)
+                crate::add_part_stats(&mut stats, &fr, part.first, o);
+                emitted += usize::from(part.first);
+                sink(fr, part)
             },
         );
         // a check can fail on a candidate that does not match, after the

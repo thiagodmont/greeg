@@ -1,16 +1,18 @@
 //! `--budget 0` written as it is found: each matched file is shaped and
-//! written once the files before it are, so memory is bounded by the files in
-//! flight, not by the matches.
+//! written once the files before it are. A file hands its matches over in
+//! parts of at most 1,024 match records while it is searched, so memory is
+//! bounded by the files in flight, each holding at most 1,024 match records
+//! plus its source bytes, and not by how many matches are printed.
 
 use crate::{
-    Common, Fmt, RgPrinted, json_native, render_footer, render_parity_file, rg_json_file,
+    Common, Fmt, RgFile, RgPrinted, json_native, render_footer, render_parity_file, rg_json_part,
     rg_json_summary, stats, verbs_out,
 };
 use anyhow::Result;
 use greeg_query::outcome::Outcome;
 use greeg_query::session::Session;
 use greeg_query::shape;
-use greeg_query::{FileResult, MatchingPolicy, Mode, Options, Rung, ScanResult};
+use greeg_query::{FileResult, MatchingPolicy, Mode, Options, Part, Rung, ScanResult};
 use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
@@ -42,6 +44,9 @@ struct Written {
     shaped: usize,
     first_file: bool,
     rg: RgPrinted,
+    /// The file being written, across its parts.
+    rg_file: RgFile,
+    last_line: u32,
     /// For the session: the first files shown, context ranges, new files.
     keys: Vec<String>,
     ranges: Vec<(String, u32, u32, u64)>,
@@ -84,7 +89,7 @@ pub(crate) fn run(
         ignored_partial: false,
         related_index: Vec::new(),
     };
-    let mut sink = |fr: FileResult| -> Result<()> {
+    let mut sink = |fr: FileResult, part: Part| -> Result<()> {
         one.files.clear();
         one.files.push(fr);
         let rep = shape::shape(&mut one);
@@ -93,18 +98,35 @@ pub(crate) fn run(
         }
         done.shaped += 1;
         done.est += rep.footer.est_tokens;
-        done.files += rep.files.len();
+        done.files += if part.first { rep.files.len() } else { 0 };
         done.hits += rep.footer.hits_shown;
         for sf in &rep.files {
             let f = &one.files[sf.file];
             match format {
-                Format::Text => render_parity_file(&mut w, f, sf, fmt, &mut done.first_file)?,
-                Format::Rg => rg_json_file(&mut w, &one, sf, &mut done.rg)?,
-                Format::Native => json_native::search_file(&mut w, &one, rep.layout, sf)?,
+                Format::Text => render_parity_file(
+                    &mut w,
+                    f,
+                    sf,
+                    &part,
+                    fmt,
+                    &mut done.first_file,
+                    &mut done.last_line,
+                )?,
+                Format::Rg => {
+                    rg_json_part(&mut w, &one, sf, &part, &mut done.rg_file, &mut done.rg)?
+                }
+                Format::Native => json_native::search_part(
+                    &mut w,
+                    &one,
+                    rep.layout,
+                    sf,
+                    &part,
+                    &mut done.last_line,
+                )?,
             }
             if session.is_some() {
                 let key = greeg_index::rel::key(&f.rel).into_owned();
-                if seen.as_ref().is_some_and(|s| !s.contains(key.as_str())) {
+                if part.first && seen.as_ref().is_some_and(|s| !s.contains(key.as_str())) {
                     done.new_files += 1;
                 }
                 for sh in &sf.hits {

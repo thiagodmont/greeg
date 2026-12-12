@@ -7,7 +7,7 @@ use anyhow::Result;
 use greeg_query::outcome::Outcome;
 use greeg_query::shape::{Layout, Report, ShownFile};
 use greeg_query::verbs::{self, DefEntry};
-use greeg_query::{FileResult, HitKind, ScanResult};
+use greeg_query::{FileResult, HitKind, Part, ScanResult};
 use serde::Serialize;
 use std::io::Write;
 
@@ -233,25 +233,39 @@ fn line_text(b: &[u8]) -> &[u8] {
     b.strip_suffix(b"\r").unwrap_or(b)
 }
 
-fn file_records(w: &mut dyn Write, r: &ScanResult, sf: &ShownFile) -> Result<()> {
+/// A file's records; its `begin` only when `part` is the first of the file.
+fn file_records(
+    w: &mut dyn Write,
+    r: &ScanResult,
+    sf: &ShownFile,
+    part: &Part,
+    last: &mut u32,
+) -> Result<()> {
     let f: &FileResult = &r.files[sf.file];
-    put(
-        w,
-        "begin",
-        &Begin {
-            path: Text::of(&f.rel),
-            encoding: f.encoding.name(),
-            coordinates: if f.encoding.transcoded() {
-                "decoded"
-            } else {
-                "bytes"
+    if part.first {
+        *last = 0;
+        put(
+            w,
+            "begin",
+            &Begin {
+                path: Text::of(&f.rel),
+                encoding: f.encoding.name(),
+                coordinates: if f.encoding.transcoded() {
+                    "decoded"
+                } else {
+                    "bytes"
+                },
+                file_flags: f.flags.names(),
+                matched_lines: if part.is_whole() {
+                    f.total
+                } else {
+                    part.file_total
+                },
+                binary_offset: f.binary_offset,
             },
-            file_flags: f.flags.names(),
-            matched_lines: f.total,
-            binary_offset: f.binary_offset,
-        },
-    )?;
-    for line in file_lines(r, sf) {
+        )?;
+    }
+    for line in file_lines(r, sf, last, &part.next_matches) {
         match line {
             FileLine::Match { hit, text } => {
                 let h = &f.hits[hit];
@@ -334,6 +348,18 @@ pub(crate) fn search_file(
     layout: Layout,
     sf: &ShownFile,
 ) -> Result<()> {
+    search_part(w, r, layout, sf, &Part::default(), &mut 0)
+}
+
+/// One part of a file's records (the whole file when it is not split).
+pub(crate) fn search_part(
+    w: &mut dyn Write,
+    r: &ScanResult,
+    layout: Layout,
+    sf: &ShownFile,
+    part: &Part,
+    last: &mut u32,
+) -> Result<()> {
     let f = &r.files[sf.file];
     match layout {
         Layout::Files => put(
@@ -354,7 +380,7 @@ pub(crate) fn search_file(
                 binary_offset: f.binary_offset,
             },
         )?,
-        _ => file_records(w, r, sf)?,
+        _ => file_records(w, r, sf, part, last)?,
     }
     Ok(())
 }
