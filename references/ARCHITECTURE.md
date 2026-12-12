@@ -774,15 +774,18 @@ When the index directory cannot be written (reason `read-only`), the inline
 `fresh::apply` of a symbol verb fails. The verb answers from a scan instead of
 exiting 2, and the first such query in a process says once on stderr: `greeg:
 cannot write the index directory DIR (Permission denied (os error 13));
-answering from a scan`. `map` and `find` exit 2 with `"reason":"read-only"`, and
+answering from a scan`. DIR is whichever directory `access(2)` refuses: the
+index directory, else its current generation directory (`g-<epoch>`), where
+deltas are written. `map` and `find` exit 2 with `"reason":"read-only"`, and
 `map` does not wait for a rebuild that was never started. A detached refresh
 that cannot publish writes `BUILD_FAILED` with `"refresh": true` (an optional
 field, absent in older records) and backs off like a build, but only refreshes
 wait for it: a failed build does not hold refreshes back, and a refresh failure
 does not hold builds back. A later successful refresh removes it. When the
 whole directory is read-only no record can be written, so no refresh is
-spawned at all (`access(2)` with `W_OK`). `doctor` prints whether the directory
-can be written.
+spawned at all (`access(2)` with `W_OK`). `doctor` prints whether the index
+directory and its current generation directory can be written, and names the
+one that cannot.
 
 Symbol verbs are the exception. `def`, `refs` and `outline` need the changed
 files' symbols, so they apply the delta inline before answering.

@@ -162,18 +162,34 @@ fn unwritable(dir: &Path, e: &anyhow::Error) -> bool {
         || greeg_index::writable(dir).is_err()
 }
 
-/// Say once, on stderr, that the index directory cannot be written, so the
-/// changed files are answered from a scan.
-fn note_read_only(dir: &Path, e: &anyhow::Error) {
+/// The directory `access(2)` refuses writes to: the index directory, else
+/// its generation directory for `epoch`.
+fn refusing_dir(dir: &Path, epoch: u64) -> Option<(PathBuf, std::io::Error)> {
+    [
+        dir.to_path_buf(),
+        dir.join(greeg_index::snapshot::gen_dir(epoch)),
+    ]
+    .into_iter()
+    .find_map(|d| greeg_index::writable(&d).err().map(|e| (d, e)))
+}
+
+/// Say once, on stderr, which directory cannot be written, so the changed
+/// files are answered from a scan.
+fn note_read_only(dir: &Path, epoch: u64, e: &anyhow::Error) {
     static NOTED: std::sync::Once = std::sync::Once::new();
     NOTED.call_once(|| {
-        let cause = e
-            .chain()
-            .find_map(|c| c.downcast_ref::<std::io::Error>())
-            .map_or_else(|| format!("{e:#}"), |io| io.to_string());
+        let (path, cause) = match refusing_dir(dir, epoch) {
+            Some((path, io)) => (path, io.to_string()),
+            None => (
+                dir.to_path_buf(),
+                e.chain()
+                    .find_map(|c| c.downcast_ref::<std::io::Error>())
+                    .map_or_else(|| format!("{e:#}"), |io| io.to_string()),
+            ),
+        };
         eprintln!(
             "greeg: cannot write the index directory {} ({cause}); answering from a scan",
-            dir.display()
+            path.display()
         );
     });
 }
@@ -819,7 +835,7 @@ fn open_fresh_with(
         let applied = match fresh::apply(&idx, &o.root, &ch) {
             Ok(n) => n,
             Err(e) if unwritable(&dir, &e) => {
-                note_read_only(&dir, &e);
+                note_read_only(&dir, idx.manifest.epoch, &e);
                 return Ok(Err(rebuilding(&idx, "read-only")));
             }
             Err(e) => return Err(e.context("apply delta")),

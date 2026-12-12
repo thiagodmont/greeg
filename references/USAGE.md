@@ -279,11 +279,12 @@ failure, doubling up to an hour. Searches and the verbs that can scan answer
 from a scan meanwhile; `map` and `find`, which need the index, exit 2.
 `greeg doctor` shows the error; `greeg index` builds at once.
 
-When the index directory is read-only, a search or a verb that needs changed
-files answers them from a scan, and greeg says so once on stderr with the
-directory and the OS error. `map` and `find` exit 2 (`reason: read-only`). A
-background refresh that cannot publish backs off the same way, and `greeg
-doctor` says whether the directory can be written.
+When the index directory or its current generation directory (`g-<epoch>`) is
+read-only, a search or a verb that needs changed files answers them from a
+scan. greeg says so once on stderr, naming whichever directory refuses writes
+and the OS error. `map` and `find` exit 2 (`reason: read-only`). A background
+refresh that cannot publish backs off the same way, and `greeg doctor` names
+the index directory or generation directory that cannot be written.
 
 ## Session memory
 

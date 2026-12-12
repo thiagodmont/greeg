@@ -5320,6 +5320,41 @@ fn an_unwritable_index_directory_answers_from_a_scan() {
     );
 }
 
+/// With only the generation directory unwritable, the stderr note and
+/// `doctor` name it, not the index directory that can be written.
+#[test]
+fn an_unwritable_generation_directory_is_the_one_reported() {
+    if is_root() {
+        return;
+    }
+    let (f, layout) = indexed_with_an_edit();
+    let current = layout.join(greeg_index::snapshot::gen_dir(
+        greeg_index::read_manifest(&layout).unwrap().epoch,
+    ));
+    let gens: Vec<PathBuf> = fs::read_dir(&layout)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with("g-"))
+        .collect();
+    assert!(gens.contains(&current), "{gens:?}");
+    let _mode = Mode::set(gens, 0o500);
+    let def = f.run(&["def", "ro_token"]);
+    assert_eq!(def.status.code(), Some(0), "{def:?}");
+    let out = String::from_utf8_lossy(&def.stdout);
+    assert!(out.contains("ro_token"), "{out}");
+    let err = String::from_utf8_lossy(&def.stderr);
+    assert_eq!(err.matches(current.to_str().unwrap()).count(), 1, "{err}");
+    assert!(!err.contains(&format!("{} (", layout.display())), "{err}");
+    let doctor = f.out(&["doctor"]);
+    assert!(doctor.contains("cannot be written"), "{doctor}");
+    assert!(doctor.contains(current.to_str().unwrap()), "{doctor}");
+    assert!(
+        !doctor.contains("the index directory can be written"),
+        "{doctor}"
+    );
+}
+
 /// A refresh that cannot publish into the generation directory is recorded,
 /// and the next search starts no other.
 #[test]

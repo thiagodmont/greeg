@@ -258,19 +258,27 @@ pub fn run(c: &Common) -> Result<()> {
         }
         _ => {}
     }
-    // the index directory: nothing is published when it cannot be written
+    // the index directory and its current generation: nothing is published
+    // when either cannot be written
     if dir.is_dir() {
-        match greeg_index::writable(&dir) {
-            Ok(()) => writeln!(w, "write     the index directory can be written")?,
-            Err(e) => {
+        let generation = manifest
+            .as_ref()
+            .map(|m| dir.join(greeg_index::snapshot::gen_dir(m.epoch)))
+            .filter(|g| g.is_dir());
+        let refused = std::iter::once(dir.clone())
+            .chain(generation)
+            .find_map(|d| greeg_index::writable(&d).err().map(|e| (d, e)));
+        match refused {
+            None => writeln!(w, "write     the index directory can be written")?,
+            Some((d, e)) => {
                 writeln!(
                     w,
                     "write     the index directory {} cannot be written ({e}); searches answer changed files from a scan",
-                    dir.display()
+                    d.display()
                 )?;
                 advice.push(format!(
                     "the index directory cannot be written: fix the permissions of {}, or point --index-dir at a directory you can write",
-                    dir.display()
+                    d.display()
                 ));
             }
         }
