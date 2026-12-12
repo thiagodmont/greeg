@@ -1,0 +1,27 @@
+crates/greeg-query/src/lib.rs
+  s_977df9301a4d36::t_5531aab6c03b01 110-112,157,438-440,2181-2183,4503-4506,4511,4514,4518-4525,4527,4545-4559
+crates/greeg-query/src/shape.rs
+  s_977df9301a4d36::t_3b29ec9ecd3ec9 400-401
+crates/greeg/src/main.rs
+  s_977df9301a4d36::t_f1113ccf6635fb 1064,2491-2492,2521-2522,2535-2537
+crates/greeg/src/stream.rs
+  s_977df9301a4d36::t_108c42beda3be8 15,20-38,90-100,122-124,132-141,186,265-319
+crates/greeg/tests/cli.rs
+  s_977df9301a4d36::t_dc133d5b6dc7f4 6082-6115
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "548b874ffe298887a9004de3dec541c033bd0fb0",
+  "prompts": {},
+  "sessions": {
+    "s_977df9301a4d36": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7e81b51b-b419-46a7-acfc-5dce65b78776",
+        "model": "unknown"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
