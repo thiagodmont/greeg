@@ -136,6 +136,26 @@ fn fsevents_finds_what_a_directory_stamp_hides() {
     let ch = check(&t, "restored mtime");
     assert_eq!(rels(ch.added.iter().map(|w| w.rel.clone())), ["lib/new.py"]);
 
+    // a file that became a directory and a directory that became a file
+    let t = tree();
+    fs::create_dir_all(t.root.join("x")).unwrap();
+    fs::create_dir_all(t.root.join("y/mod")).unwrap();
+    fs::write(t.root.join("x/conf"), "one\n").unwrap();
+    fs::write(t.root.join("y/mod/inner.txt"), "one\n").unwrap();
+    settle();
+    build_index(&t);
+    fs::remove_file(t.root.join("x/conf")).unwrap();
+    fs::create_dir(t.root.join("x/conf")).unwrap();
+    fs::write(t.root.join("x/conf/inner.txt"), "two\n").unwrap();
+    fs::remove_dir_all(t.root.join("y/mod")).unwrap();
+    fs::write(t.root.join("y/mod"), "two\n").unwrap();
+    let ch = check(&t, "type changes");
+    assert_eq!(
+        rels(ch.added.iter().map(|w| w.rel.clone())),
+        ["x/conf/inner.txt", "y/mod"]
+    );
+    assert!(!ch.touched_dirs.iter().any(|d| d.rel == b"y/mod"), "{ch:?}");
+
     // a directory unreadable at build, readable again
     if let Some(t) = locked_tree() {
         let ch = check(&t, "still unreadable");
