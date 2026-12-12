@@ -67,6 +67,8 @@ pub struct Options {
     pub root: PathBuf,
     pub paths: Vec<PathBuf>,
     pub globs: Vec<String>,
+    /// Globs that skip matching files only, never directories (grep's `--exclude`).
+    pub exclude_files: Vec<String>,
     pub types: Vec<String>,
     pub types_not: Vec<String>,
     pub no_ignore: bool,
@@ -120,6 +122,7 @@ impl Default for Options {
             root: PathBuf::from("."),
             paths: vec![],
             globs: vec![],
+            exclude_files: vec![],
             types: vec![],
             types_not: vec![],
             no_ignore: false,
@@ -742,6 +745,7 @@ fn operand_excluded(
     o: &Options,
     ov: &ignore::overrides::Override,
     dov: Option<&ignore::overrides::Override>,
+    files: Option<&ignore::overrides::Override>,
     root: &Path,
 ) -> bool {
     let rel = greeg_index::rel::of(&o.root, root);
@@ -750,6 +754,7 @@ fn operand_excluded(
         dov.is_some_and(|d| d.matched(path, true).is_ignore())
     } else {
         ov.matched(path, false).is_ignore()
+            || files.is_some_and(|f| f.matched(path, false).is_ignore())
     }
 }
 
@@ -774,7 +779,8 @@ pub(crate) fn walk_builder(
     {
         // grep applies its globs to the operands too; the walker never does
         let dov = dir_excludes(o)?;
-        roots.retain(|r| !operand_excluded(o, ov, dov.as_ref(), r));
+        let files = exclude_files_override(o)?;
+        roots.retain(|r| !operand_excluded(o, ov, dov.as_ref(), files.as_ref(), r));
         if roots.is_empty() {
             // the walk yields only the root directory, which is no file
             nothing = true;
@@ -798,8 +804,19 @@ pub(crate) fn walk_builder(
     // greeg's own directories are never searched
     let owned = greeg_index::owned_ids(o.index_dir.as_deref());
     let skip_git = bounds.skip_git;
+    let exclude_files = exclude_files_override(o)?;
+    let from_grep = o.from_grep;
     wb.filter_entry(move |e| {
-        !(greeg_index::is_owned(&owned, e) || skip_git && e.file_name() == ".git")
+        if greeg_index::is_owned(&owned, e) || skip_git && e.file_name() == ".git" {
+            return false;
+        }
+        let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+        // operands are never filtered, as with `-g`, except under grep's own rules
+        is_dir
+            || e.depth() == 0 && !from_grep
+            || !exclude_files
+                .as_ref()
+                .is_some_and(|ov| ov.matched(e.path(), false).is_ignore())
     });
     if !o.types.is_empty() || !o.types_not.is_empty() {
         wb.types(build_types(o)?);
@@ -808,6 +825,19 @@ pub(crate) fn walk_builder(
         wb.overrides(ov);
     }
     Ok(wb)
+}
+
+/// The `--exclude-files` globs as ignore globs (`!GLOB`), to test files only.
+pub(crate) fn exclude_files_override(o: &Options) -> Result<Option<ignore::overrides::Override>> {
+    if o.exclude_files.is_empty() {
+        return Ok(None);
+    }
+    let mut ob = ignore::overrides::OverrideBuilder::new(&o.root);
+    for g in &o.exclude_files {
+        ob.add(&format!("!{g}"))
+            .with_context(|| format!("bad glob {g:?}"))?;
+    }
+    Ok(Some(ob.build()?))
 }
 
 /// One matched line as recorded by the sink: line number, absolute line

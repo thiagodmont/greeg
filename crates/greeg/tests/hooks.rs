@@ -546,6 +546,7 @@ fn rewritten_greps_find_the_lines_grep_finds() {
         "grep -rnF 'a+b' .",
         "grep -rn --include=*.py foo .",
         "grep -rn --exclude-dir=py foo .",
+        "grep -rn --exclude=*.py foo .",
         "grep -rn foo py",
         "grep -rn foo",
     ] {
@@ -572,6 +573,41 @@ fn rewritten_greps_find_the_lines_grep_finds() {
             lines(&grep.stdout),
             "{command} → {rewritten}"
         );
+    }
+    // `--exclude` skips files, never the directories named alike, on both backends
+    fs::create_dir_all(tree.join("src")).unwrap();
+    fs::write(tree.join("src/main.rs"), "fn needle() {}\n").unwrap();
+    fs::create_dir_all(tree.join("tests")).unwrap();
+    fs::write(tree.join("tests/helper.rs"), "needle();\n").unwrap();
+    let build = f.command(BIN).args(["index", "--quiet"]).output().unwrap();
+    assert!(build.status.success(), "{build:?}");
+    for command in [
+        "grep -rl --exclude='test*' needle .",
+        "grep -rl --exclude=tests needle .",
+        "grep -rn --exclude=*.py foo .",
+    ] {
+        let grep = f
+            .command("/bin/sh")
+            .args(["-c", command])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let rewritten = f
+            .rewrite("claude", command)
+            .replacen("greeg ", "greeg --budget 0 ", 1);
+        for indexed in [false, true] {
+            let out = f.search(&rewritten, indexed);
+            assert_eq!(
+                out.status.code(),
+                grep.status.code(),
+                "{command} indexed={indexed}: {out:?}"
+            );
+            assert_eq!(
+                lines(&out.stdout),
+                lines(&grep.stdout),
+                "{command} → {rewritten} indexed={indexed}"
+            );
+        }
     }
     // grep applies its globs to a named file or directory, on both backends
     let build = f.command(BIN).args(["index", "--quiet"]).output().unwrap();

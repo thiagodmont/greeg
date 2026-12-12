@@ -29,6 +29,7 @@ pub(crate) struct Selection<'a> {
     /// Root-relative positional paths; empty selects the whole root.
     paths: Vec<Vec<u8>>,
     overrides: Option<Override>,
+    exclude_files: Option<Override>,
     dir_excludes: Option<Override>,
     types: Option<Types>,
 }
@@ -44,6 +45,7 @@ impl<'a> Selection<'a> {
             }
             Some(ob.build()?)
         };
+        let exclude_files = crate::exclude_files_override(o)?;
         let dir_excludes = crate::dir_excludes(o)?;
         let types = if o.types.is_empty() && o.types_not.is_empty() {
             None
@@ -54,6 +56,7 @@ impl<'a> Selection<'a> {
             o,
             paths,
             overrides,
+            exclude_files,
             dir_excludes,
             types,
         })
@@ -246,6 +249,13 @@ impl<'a> Selection<'a> {
     /// Types never apply to an operand.
     fn filters_pass(&self, rel: &[u8], root: Option<usize>) -> bool {
         let from_grep = self.o.from_grep;
+        // `--exclude-files` skips files only, never a directory of that name
+        if (from_grep || root != Some(rel.len()))
+            && let Some(ov) = &self.exclude_files
+            && ov.matched(as_path(rel), false).is_ignore()
+        {
+            return false;
+        }
         let mut decided = false;
         if let Some(ov) = &self.overrides {
             if from_grep || root != Some(rel.len()) {

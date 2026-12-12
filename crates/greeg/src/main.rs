@@ -160,6 +160,14 @@ struct Common {
     /// Include or exclude files by glob (prefix ! to exclude)
     #[arg(short = 'g', long = "glob", value_name = "GLOB", global = true)]
     globs: Vec<String>,
+    /// Skip files (not directories) whose name matches a glob: grep's `--exclude`
+    #[arg(
+        long = "exclude-files",
+        value_name = "GLOB",
+        global = true,
+        hide = true
+    )]
+    exclude_files: Vec<String>,
     /// Only search files of a language: py rs js ts kt (or full names)
     #[arg(short = 't', long = "type", value_name = "TYPE", global = true)]
     types: Vec<String>,
@@ -1008,6 +1016,7 @@ fn build_options(c: &Common, pattern: String, paths: Vec<PathBuf>) -> Result<Opt
         root,
         paths,
         globs: c.globs.clone(),
+        exclude_files: c.exclude_files.clone(),
         types: c.types.clone(),
         types_not: c.types_not.clone(),
         no_ignore: c.no_ignore || c.unrestricted >= 1,
