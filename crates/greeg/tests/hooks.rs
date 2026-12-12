@@ -226,6 +226,14 @@ fn explain_reports_the_rewrite_or_the_decline_reason() {
     let (code, out) = explain("rg needle", true);
     assert_eq!(code, Some(1));
     assert!(out.starts_with("declined: RIPGREP_CONFIG_PATH"), "{out}");
+    for command in ["grep -rnE '(?:foo|bar)baz' d", "grep -rnE '(?i)foo' d"] {
+        let (code, out) = explain(command, false);
+        assert_eq!(code, Some(1), "{command}: {out}");
+        assert!(
+            out.starts_with("declined: ") && out.contains("`(?` group"),
+            "{command}: {out}"
+        );
+    }
     assert!(!f.0.join("stats").exists());
 }
 
