@@ -107,6 +107,9 @@ pub struct Options {
     /// grep's `--include`/`--exclude`/`--exclude-dir` do. Otherwise filters
     /// never apply to a named path, as in ripgrep.
     pub from_grep: bool,
+    /// A streamed file split into parts is counted in a second pass, so
+    /// each part carries [`Part::file_total`].
+    pub count_parts: bool,
 }
 
 impl Default for Options {
@@ -151,6 +154,7 @@ impl Default for Options {
             sort_path: false,
             keep_lines: 0,
             from_grep: false,
+            count_parts: false,
         }
     }
 }
@@ -431,8 +435,9 @@ pub const PART_LINES: usize = 1024;
 pub struct Part {
     pub first: bool,
     pub last: bool,
-    /// Matched lines of the whole file (after `--kind`), set on every part of
-    /// a split file.
+    /// Matched lines of the whole file (after `--kind`). A whole file always
+    /// carries it; a split file's parts only with [`Options::count_parts`],
+    /// and 0 otherwise.
     pub file_total: usize,
     /// The matched lines that follow this part's last line, as many as its
     /// after-context reaches: they are printed with the next part.
@@ -2173,7 +2178,9 @@ pub(crate) fn process_file_parts(
             excluded.set(
                 flags.has(FileFlags::BINARY) || need_path_flags && excluded_by_flags(o, flags),
             );
-            file_total.set(count_pass());
+            if o.count_parts {
+                file_total.set(count_pass());
+            }
         }
         let take = held.len().saturating_sub(held_back);
         let next: Vec<u32> = held[take..].iter().map(|l| l.line).collect();
@@ -4493,21 +4500,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_unbudgeted_file_is_handed_over_in_bounded_parts() {
-        let root = std::env::temp_dir().join(format!("greeg-query-parts-{}", std::process::id()));
+    /// A directory holding `big.txt` of 200,000 `x` lines, and options
+    /// searching it for `x` without a budget.
+    fn big_parts_tree(name: &str) -> Options {
+        let root = std::env::temp_dir().join(format!("greeg-query-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let text: String = (0..200_000).map(|_| "x\n").collect();
         fs::write(root.join("big.txt"), text).unwrap();
-        let o = Options {
+        Options {
             pattern: "x".into(),
             root: root.clone(),
-            paths: vec![root.clone()],
+            paths: vec![root],
             use_index: false,
             budget: 0,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_unbudgeted_file_is_handed_over_in_bounded_parts() {
+        let o = Options {
+            count_parts: true,
+            ..big_parts_tree("parts")
         };
+        let root = o.root.clone();
         let mut parts: Vec<(usize, Vec<u32>, Part)> = Vec::new();
         let r = scan_streamed_exact(&o, &mut |f, part| {
             parts.push((f.hits.len(), f.hits.iter().map(|h| h.line).collect(), part));
@@ -4525,6 +4542,21 @@ mod tests {
         assert!(parts[0].2.first && parts.last().unwrap().2.last);
         assert!(parts.iter().all(|(.., p)| p.file_total == 200_000));
         assert!(r.stats.max_held > 0 && r.stats.max_held <= PART_LINES);
+    }
+
+    #[test]
+    fn a_split_file_is_not_counted_again_unless_asked() {
+        let o = big_parts_tree("parts-uncounted");
+        let mut parts: Vec<Part> = Vec::new();
+        let r = scan_streamed_exact(&o, &mut |_, part| {
+            parts.push(part);
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&o.root);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.file_total == 0));
+        assert_eq!((r.stats.files_matched, r.stats.total_hits), (1, 200_000));
     }
 
     #[test]

@@ -6079,3 +6079,37 @@ fn json_context_across_a_part_boundary_writes_each_line_once() {
         }
     }
 }
+
+#[test]
+fn after_context_past_the_held_back_matches_prints_them_as_matches() {
+    let f = big_file_fixture(3000);
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["-A", "600", "--budget", "0", "--no-ladder", "x"]);
+        let out = f.out(&args);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3000, "{args:?}");
+        for (i, l) in lines.iter().enumerate() {
+            assert_eq!(*l, format!("big.txt:{}:x", i + 1), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_split_file_charges_its_header_once_in_the_estimate() {
+    let f = empty_fixture();
+    w(&f.root.join("a.txt"), &"x\n".repeat(1000));
+    w(&f.root.join("b.txt"), &"x\n".repeat(1001));
+    w(&f.root.join("c.txt"), &"x\n".repeat(200_000));
+    f.indexed();
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let est = |file: &str| -> i64 {
+            let mut args = backend.clone();
+            args.extend(["--json", "--budget", "0", "--no-ladder", "x", file]);
+            let footer = json_footer(&f.run(&args).stdout);
+            footer["data"]["est_tokens"].as_i64().unwrap()
+        };
+        let (a, b, c) = (est("a.txt"), est("b.txt"), est("c.txt"));
+        assert_eq!(c - a, 199_000 * (b - a), "{backend:?}: {a} {b} {c}");
+    }
+}

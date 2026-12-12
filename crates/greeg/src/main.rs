@@ -1061,6 +1061,7 @@ fn build_options(c: &Common, pattern: String, paths: Vec<PathBuf>) -> Result<Opt
         precise: c.precise,
         sort_path,
         keep_lines: 0,
+        count_parts: false,
     })
 }
 
@@ -2487,8 +2488,8 @@ fn render_parity(w: &mut impl Write, r: &ScanResult, rep: &Report, fmt: Fmt) -> 
 /// One file of [`render_parity`]; `first_file` is whether none was written.
 ///
 /// A part of a split file is written after its earlier parts: `last` is the
-/// last line written of the file so far, and the part's `next_matches` mark
-/// the context lines that match.
+/// last line written of the file so far, and the part's `next_matches` are
+/// the matched lines the next part writes, where this part's context stops.
 fn render_parity_file(
     w: &mut impl Write,
     f: &greeg_query::FileResult,
@@ -2517,12 +2518,8 @@ fn render_parity_file(
         *first_file = false;
         *last = 0;
     }
-    let hit_lines: std::collections::BTreeSet<u32> = sf
-        .hits
-        .iter()
-        .map(|sh| f.hits[sh.hit].line)
-        .chain(part.next_matches.iter().copied())
-        .collect();
+    let hit_lines: std::collections::BTreeSet<u32> =
+        sf.hits.iter().map(|sh| f.hits[sh.hit].line).collect();
     for sh in &sf.hits {
         let h = &f.hits[sh.hit];
         match &sh.context {
@@ -2534,6 +2531,9 @@ fn render_parity_file(
                     let ln = first + i as u32;
                     if ln <= *last {
                         continue;
+                    }
+                    if !hit_lines.contains(&ln) && part.next_matches.contains(&ln) {
+                        break;
                     }
                     prefix(w, ln, if hit_lines.contains(&ln) { ':' } else { '-' })?;
                     w.write_all(l)?;
