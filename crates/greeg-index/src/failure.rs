@@ -29,6 +29,10 @@ pub struct BuildFailure {
     pub attempts: u32,
     /// The root the builds were for: an `--index-dir` can serve several.
     pub root: String,
+    /// A refresh could not publish its delta, not a build that failed: a
+    /// refresh failure backs off refreshes only, and a build may still run.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 impl BuildFailure {
@@ -70,14 +74,45 @@ pub fn read(dir: &Path, root: &Path) -> Option<BuildFailure> {
 /// otherwise. An error means `dir` cannot be written, so the build cannot
 /// publish either. Nothing is written under `--no-persist`.
 pub fn begin(dir: &Path, root: &Path) -> anyhow::Result<()> {
-    let attempts = read(dir, root).map_or(0, |f| f.attempts).saturating_add(1);
-    write(dir, root, UNFINISHED, attempts)
+    // refresh failures are not builds in a row: count from the builds only
+    let attempts = read(dir, root)
+        .filter(|f| !f.refresh)
+        .map_or(0, |f| f.attempts)
+        .saturating_add(1);
+    write(dir, root, UNFINISHED, attempts, false)
 }
 
 /// The build `begin` recorded failed with `error`.
 pub fn fail(dir: &Path, root: &Path, error: &str) -> anyhow::Result<()> {
-    let attempts = read(dir, root).map_or(1, |f| f.attempts);
-    write(dir, root, error, attempts)
+    let attempts = read(dir, root)
+        .filter(|f| !f.refresh)
+        .map_or(1, |f| f.attempts);
+    write(dir, root, error, attempts, false)
+}
+
+/// A refresh of `root` in `dir` could not publish its delta: refreshes back
+/// off like builds do, builds are not held back. A build failure that is
+/// still backing off keeps the record: replacing it would end that build's
+/// back-off.
+pub fn fail_refresh(dir: &Path, root: &Path, error: &str) -> anyhow::Result<()> {
+    let last = read(dir, root);
+    if last
+        .as_ref()
+        .is_some_and(|f| !f.refresh && f.backing_off(now_ms()))
+    {
+        return Ok(());
+    }
+    let attempts = last
+        .filter(|f| f.refresh)
+        .map_or(1, |f| f.attempts.saturating_add(1));
+    write(dir, root, error, attempts, true)
+}
+
+/// Remove the record when it is a refresh failure: a refresh published.
+pub fn clear_refresh(dir: &Path, root: &Path) {
+    if read(dir, root).is_some_and(|f| f.refresh) {
+        clear(dir);
+    }
 }
 
 /// Remove the record: a build in `dir` succeeded.
@@ -122,7 +157,7 @@ fn remove_claims(dir: &Path, keep: Option<&str>) {
     }
 }
 
-fn write(dir: &Path, root: &Path, error: &str, attempts: u32) -> anyhow::Result<()> {
+fn write(dir: &Path, root: &Path, error: &str, attempts: u32, refresh: bool) -> anyhow::Result<()> {
     let mut error = error.replace(['\n', '\r'], " ");
     if error.len() > MAX_ERROR {
         let mut end = MAX_ERROR;
@@ -137,6 +172,7 @@ fn write(dir: &Path, root: &Path, error: &str, attempts: u32) -> anyhow::Result<
         at_unix_ms: now_ms(),
         attempts,
         root: root_name(root),
+        refresh,
     };
     write_file(dir, NAME, &serde_json::to_vec(&f)?)
 }
@@ -170,6 +206,48 @@ mod tests {
         assert!(f(1).backing_off(1_029_999));
         assert!(!f(1).backing_off(1_030_000));
         assert!(!f(1).backing_off(999_999), "from the future");
+    }
+
+    #[test]
+    fn a_refresh_failure_is_marked_and_a_build_failure_is_not() {
+        let d = std::env::temp_dir().join(format!("greeg-failure-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let root = d.join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        clear(&d);
+        begin(&d, &root).unwrap();
+        fail(&d, &root, "boom").unwrap();
+        assert!(!read(&d, &root).unwrap().refresh);
+        clear_refresh(&d, &root);
+        assert!(read(&d, &root).is_some(), "a build failure stays");
+        clear(&d);
+        fail_refresh(&d, &root, "denied").unwrap();
+        assert!(read(&d, &root).unwrap().refresh);
+        fail_refresh(&d, &root, "denied").unwrap();
+        assert_eq!(read(&d, &root).unwrap().attempts, 2);
+        clear_refresh(&d, &root);
+        assert!(read(&d, &root).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_refresh_leaves_a_backing_off_build_failure_and_a_build_ignores_refresh_counts() {
+        let d = std::env::temp_dir().join(format!("greeg-failure-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let root = d.join("a");
+        std::fs::create_dir_all(&root).unwrap();
+        clear(&d);
+        begin(&d, &root).unwrap();
+        fail(&d, &root, "boom").unwrap();
+        fail_refresh(&d, &root, "denied").unwrap();
+        let f = read(&d, &root).unwrap();
+        assert!(!f.refresh && f.error == "boom", "the build record stays");
+        clear(&d);
+        fail_refresh(&d, &root, "denied").unwrap();
+        fail_refresh(&d, &root, "denied").unwrap();
+        begin(&d, &root).unwrap();
+        assert_eq!(read(&d, &root).unwrap().attempts, 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

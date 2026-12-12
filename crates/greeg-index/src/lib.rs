@@ -434,6 +434,20 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Can `dir` be written? Asks `access(2)` with `W_OK` and writes nothing, so
+/// the error is the OS's (`EACCES`, `EROFS`, `ENOENT`).
+pub fn writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c` is a NUL-terminated path that outlives the call.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub fn read_manifest(dir: &Path) -> Option<Manifest> {
     let s = std::fs::read(dir.join("manifest")).ok()?;
     let m: Manifest = serde_json::from_slice(&s).ok()?;
@@ -454,6 +468,22 @@ pub fn write_manifest(dir: &Path, m: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writable_asks_the_os_without_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes anywhere
+        }
+        let d = std::env::temp_dir().join(format!("greeg-writable-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(writable(&d).is_ok());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = writable(&d).unwrap_err();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn utf8_roots_keep_the_directory_names_of_earlier_releases() {

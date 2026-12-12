@@ -218,6 +218,25 @@ pub fn run(c: &Common) -> Result<()> {
             "build     running, after {} failed in a row",
             f.attempts - 1
         )?,
+        Some(f) if !building && f.refresh => {
+            let now = greeg_index::now_ms();
+            let next = if f.backing_off(now) {
+                format!("in {} s", (f.retry_at() - now).div_ceil(1000))
+            } else {
+                "on the next query".into()
+            };
+            writeln!(
+                w,
+                "refresh   failed {} time(s) in a row, last {}: {}; background refreshes resume {next}",
+                f.attempts,
+                ago(f.at_unix_ms),
+                f.error
+            )?;
+            advice.push(
+                "the background refresh cannot publish changes: fix the cause (often a directory that cannot be written), then run `greeg index`"
+                    .into(),
+            );
+        }
         Some(f) if !building => {
             let now = greeg_index::now_ms();
             let next = if f.backing_off(now) {
@@ -238,6 +257,23 @@ pub fn run(c: &Common) -> Result<()> {
             );
         }
         _ => {}
+    }
+    // the index directory: nothing is published when it cannot be written
+    if dir.is_dir() {
+        match greeg_index::writable(&dir) {
+            Ok(()) => writeln!(w, "write     the index directory can be written")?,
+            Err(e) => {
+                writeln!(
+                    w,
+                    "write     the index directory {} cannot be written ({e}); searches answer changed files from a scan",
+                    dir.display()
+                )?;
+                advice.push(format!(
+                    "the index directory cannot be written: fix the permissions of {}, or point --index-dir at a directory you can write",
+                    dir.display()
+                ));
+            }
+        }
     }
     // extra languages
     let reg = extra::registry();

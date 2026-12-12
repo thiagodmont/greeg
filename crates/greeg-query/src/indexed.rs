@@ -104,6 +104,13 @@ fn note_failed_build(root: &Path, dir: &Path) {
     } else {
         "the next now".into()
     };
+    if f.refresh {
+        eprintln!(
+            "greeg: the background index refresh failed ({}); changed files are answered from disk until one succeeds, {next}; `greeg doctor` has more",
+            f.error
+        );
+        return;
+    }
     eprintln!(
         "greeg: the background index build failed ({}); searches scan until one succeeds, {next}; `greeg doctor` has more",
         f.error
@@ -135,7 +142,40 @@ fn backing_off(root: &Path, dir: &Path) -> bool {
     // while a build runs, the record is that build's, not a failure
     !greeg_index::lock::marker_held(dir, greeg_index::lock::Work::Build)
         && greeg_index::failure::read(dir, root)
-            .is_some_and(|f| f.backing_off(greeg_index::now_ms()))
+            .is_some_and(|f| !f.refresh && f.backing_off(greeg_index::now_ms()))
+}
+
+/// The last refresh of `root` in `dir` failed to publish, and the next waits.
+/// A failed build does not hold refreshes back.
+fn refresh_backing_off(root: &Path, dir: &Path) -> bool {
+    greeg_index::failure::read(dir, root)
+        .is_some_and(|f| f.refresh && f.backing_off(greeg_index::now_ms()))
+}
+
+/// Did `fresh::apply` fail because the directory refuses writes? Other
+/// errors (a full disk, a corrupt generation) are not a read-only directory.
+fn unwritable(dir: &Path, e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| matches!(io.kind(), PermissionDenied | ReadOnlyFilesystem))
+        || greeg_index::writable(dir).is_err()
+}
+
+/// Say once, on stderr, that the index directory cannot be written, so the
+/// changed files are answered from a scan.
+fn note_read_only(dir: &Path, e: &anyhow::Error) {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    NOTED.call_once(|| {
+        let cause = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<std::io::Error>())
+            .map_or_else(|| format!("{e:#}"), |io| io.to_string());
+        eprintln!(
+            "greeg: cannot write the index directory {} ({cause}); answering from a scan",
+            dir.display()
+        );
+    });
 }
 
 /// Queue a detached `greeg index --refresh`: this query
@@ -208,6 +248,11 @@ fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     if !refresh && backing_off(root, dir) {
         return;
     }
+    // a refresh that cannot publish waits, and none starts in a directory
+    // that cannot be written (no record could be kept there either)
+    if refresh && (refresh_backing_off(root, dir) || greeg_index::writable(dir).is_err()) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -266,8 +311,17 @@ fn refresh_inner(root: &Path, dir: &Path, threads: usize, stat_pass: bool) -> Re
         spawn_build_now(root, dir, Queued::Build);
         return Ok(());
     }
-    fresh::apply(&idx, root, &ch).context("apply delta")?;
-    Ok(())
+    match fresh::apply(&idx, root, &ch).context("apply delta") {
+        Ok(_) => {
+            greeg_index::failure::clear_refresh(dir, root);
+            Ok(())
+        }
+        Err(e) => {
+            // best effort: the directory may be what cannot be written
+            let _ = greeg_index::failure::fail_refresh(dir, root, &format!("{e:#}"));
+            Err(e)
+        }
+    }
 }
 
 /// The check a detached refresh runs: the stat pass when asked for, else
@@ -538,7 +592,9 @@ pub struct Rebuilding {
     /// `fresh::RebuildReason::name`, `no-index`, `other-root`, `corrupt`,
     /// `no-persist` when changes would have to be published first, or
     /// `unreadable` when the check could not stat part of the tree (no
-    /// build is queued), or `build-failed` while a failed build backs off.
+    /// build is queued), `build-failed` while a failed build backs off, or
+    /// `read-only` when the index directory cannot be written (nothing is
+    /// queued).
     pub reason: &'static str,
     /// How long the build it replaces took, when there was one.
     pub estimate_ms: Option<u64>,
@@ -551,6 +607,11 @@ impl std::fmt::Display for Rebuilding {
         if self.reason == "build-failed" && persist::allowed() {
             return f.write_str(
                 "the index cannot answer this: its last build failed (reason: build-failed) and the next waits; `greeg doctor` shows why, `greeg index` builds now",
+            );
+        }
+        if self.reason == "read-only" {
+            return f.write_str(
+                "the index cannot answer this: the index directory cannot be written (reason: read-only), so changes cannot be published; `greeg doctor` shows the directory",
             );
         }
         if self.reason == "unreadable" {
@@ -600,7 +661,12 @@ pub fn open_for_graph(o: &Options, threads: usize) -> Result<Opened> {
         .is_some_and(|ms| ms < GRAPH_WAIT.as_millis() as u64);
     let dir = greeg_index::index_dir(&o.root, o.index_dir.as_deref())?;
     // no build starts while a failed one backs off: there is nothing to wait for
-    if o.fresh == Fresh::None || !quick || !persist::allowed() || backing_off(&o.root, &dir) {
+    if o.fresh == Fresh::None
+        || rb.reason == "read-only"
+        || !quick
+        || !persist::allowed()
+        || backing_off(&o.root, &dir)
+    {
         return Err(rb.into());
     }
     flush_pending_build();
@@ -748,7 +814,16 @@ fn open_fresh_with(
             return Ok(Err(rebuilding(&idx, "no-persist")));
         }
         before_apply();
-        let applied = fresh::apply(&idx, &o.root, &ch).context("apply delta")?;
+        // the directory cannot be written: no build or refresh could publish
+        // either, so the changed files are answered from a scan
+        let applied = match fresh::apply(&idx, &o.root, &ch) {
+            Ok(n) => n,
+            Err(e) if unwritable(&dir, &e) => {
+                note_read_only(&dir, &e);
+                return Ok(Err(rebuilding(&idx, "read-only")));
+            }
+            Err(e) => return Err(e.context("apply delta")),
+        };
         idx = Index::open(&dir)?;
         // a build for another root may have published in between
         if !idx.built_for(&o.root) {
@@ -1444,6 +1519,18 @@ pub(crate) fn classify_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_says_the_index_directory_cannot_be_written() {
+        let text = Rebuilding {
+            reason: "read-only",
+            estimate_ms: Some(10),
+            generation: 1,
+        }
+        .to_string();
+        assert!(text.contains("cannot be written"), "{text}");
+        assert!(text.contains("doctor"), "{text}");
+    }
 
     /// A verb's panic that its scan answer hits too is the verb's: it is
     /// raised as it is, and the index is not marked for rebuild.
