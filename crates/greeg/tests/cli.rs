@@ -3766,6 +3766,108 @@ fn fsevents_answers_edits_and_falls_back_to_stat_when_events_are_lost() {
     check(6, true);
 }
 
+/// Text written to a file a process still holds open raises no event until
+/// the file is closed: a file named on the command line is stat'd, so the
+/// indexed answer finds it while the writer runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
+    let f = empty_fixture();
+    filler(&f);
+    w(&f.root.join("ho/log.txt"), "start\n");
+    f.indexed();
+    settle(&f.root);
+    let mut writer = Command::new("sh")
+        .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 60"])
+        .current_dir(&f.root)
+        .spawn()
+        .expect("start the writer");
+    let log = f.root.join("ho/log.txt");
+    for _ in 0..100 {
+        if fs::read_to_string(&log).unwrap().contains("needle_open") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let cutoff = [(
+        "GREEG_DEBUG_FSEVENTS_CUTOFF_MS",
+        std::ffi::OsStr::new("2000"),
+    )];
+    let layout = greeg_index::format_dir(&f.index);
+    let deltas = || greeg_index::read_manifest(&layout).unwrap().deltas;
+    let before = deltas();
+    let o = f.run_env(
+        &["--fresh", "fsevents", "-c", "needle_open", "ho/log.txt"],
+        &cutoff,
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ho/log.txt:1");
+    // the detached stat refresh publishes it while the writer still holds it
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while deltas() == before && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let unnamed = f.run_env(&["--fresh", "fsevents", "-c", "needle_open"], &cutoff);
+    let running = writer.try_wait().unwrap().is_none();
+    let _ = writer.kill();
+    let _ = writer.wait();
+    assert!(running, "the writer held the file open throughout");
+    assert!(deltas() > before, "the detached refresh published nothing");
+    assert_eq!(unnamed.status.code(), Some(0), "{unnamed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&unnamed.stdout).trim(),
+        "ho/log.txt:1"
+    );
+}
+
+/// `greeg index --refresh --stat-pass`, the detached step of a search that
+/// named a changed file, publishes what the stat pass finds; the flag is
+/// internal and needs `--refresh`.
+#[test]
+fn index_refresh_with_the_stat_pass_publishes_a_change() {
+    let f = fixture();
+    filler(&f);
+    f.indexed();
+    let layout = greeg_index::format_dir(&f.index);
+    let deltas = || greeg_index::read_manifest(&layout).unwrap().deltas;
+    let before = deltas();
+    w(&f.root.join("src/util.rs"), "pub fn needle_stat() {}\n");
+    let o = f.run(&["index", "--refresh", "--stat-pass"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(deltas(), before + 1);
+
+    let alone = f.run(&["index", "--stat-pass"]);
+    assert_ne!(alone.status.code(), Some(0), "{alone:?}");
+    let help = greeg().args(["index", "--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("stat-pass"));
+}
+
+/// `--explain` shows the age of the last stat pass when the event check
+/// answered, and omits it when the stat pass did.
+#[cfg(target_os = "macos")]
+#[test]
+fn explain_shows_the_age_of_the_last_stat_pass_when_events_answered() {
+    let f = empty_fixture();
+    filler(&f);
+    f.indexed();
+    let cutoff = [(
+        "GREEG_DEBUG_FSEVENTS_CUTOFF_MS",
+        std::ffi::OsStr::new("5000"),
+    )];
+    // the stat pass records when it ran
+    let stat = f.err(&["hay", "--fresh", "stat", "--explain"]);
+    assert!(stat.contains("fresh stat "), "{stat}");
+    assert!(!stat.contains("stat pass"), "{stat}");
+    let o = f.run_env(&["hay", "--fresh", "fsevents", "--explain"], &cutoff);
+    let err = String::from_utf8_lossy(&o.stderr);
+    let age = err
+        .split_once("fresh fsevents (stat pass ")
+        .and_then(|(_, rest)| rest.split_once(" s ago)"))
+        .map(|(n, _)| n);
+    assert!(age.is_some_and(|n| n.parse::<u64>().is_ok()), "{err}");
+}
+
 /// `find` ranks files for a question in plain words: the file whose path,
 /// definitions and words hold its pieces comes first, a test file is demoted,
 /// filters apply, and an edit since the build counts.

@@ -487,6 +487,9 @@ enum Cmd {
         /// detached step of a search that answered first
         #[arg(long = "refresh")]
         refresh: bool,
+        /// Internal: the refresh runs the stat pass, whatever check the index would pick
+        #[arg(long = "stat-pass", hide = true, requires = "refresh")]
+        stat_pass: bool,
     },
     /// Where is NAME defined? Ranked by kind, visibility, PageRank and reachability from --from; --mode block prints each body
     Def {
@@ -699,6 +702,7 @@ fn run_index(
     phase1: bool,
     quiet: bool,
     refresh: bool,
+    stat_pass: bool,
 ) -> Result<()> {
     let dir = greeg_index::index_dir(&root, index_dir.as_deref())?;
     if refresh {
@@ -706,6 +710,7 @@ fn run_index(
             &root,
             &dir,
             if threads == 0 { 4 } else { threads },
+            stat_pass,
         );
     }
     if status {
@@ -1185,8 +1190,9 @@ fn run() -> Result<()> {
                 phase1,
                 quiet,
                 refresh,
+                stat_pass,
             } => run_index(
-                root, index_dir, status, check, fresh, threads, phase1, quiet, refresh,
+                root, index_dir, status, check, fresh, threads, phase1, quiet, refresh, stat_pass,
             ),
             Cmd::Def {
                 name,
