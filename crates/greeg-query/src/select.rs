@@ -30,6 +30,7 @@ pub(crate) struct Selection<'a> {
     paths: Vec<Vec<u8>>,
     overrides: Option<Override>,
     exclude_files: Option<Override>,
+    dir_excludes: Option<Override>,
     types: Option<Types>,
 }
 
@@ -45,6 +46,7 @@ impl<'a> Selection<'a> {
             Some(ob.build()?)
         };
         let exclude_files = crate::exclude_files_override(o)?;
+        let dir_excludes = crate::dir_excludes(o)?;
         let types = if o.types.is_empty() && o.types_not.is_empty() {
             None
         } else {
@@ -55,6 +57,7 @@ impl<'a> Selection<'a> {
             paths,
             overrides,
             exclude_files,
+            dir_excludes,
             types,
         })
     }
@@ -219,38 +222,82 @@ impl<'a> Selection<'a> {
     /// override glob decides first (a whitelist wins over types) and ignore
     /// globs also apply to every ancestor directory, as the walker would
     /// prune them; then the exclusion flags.
+    ///
+    /// A named operand and its ancestors are never filtered, as the walker
+    /// never filters a root; under `from_grep` the globs apply to them too,
+    /// as grep's `--include`/`--exclude`/`--exclude-dir` do.
     pub(crate) fn selects(&self, rel: &[u8], flags: FileFlags) -> bool {
-        if !crate::indexed::path_allowed(rel, &self.paths) {
-            return false;
-        }
-        if let Some(ov) = &self.exclude_files
+        let admitted = if self.paths.is_empty() {
+            self.filters_pass(rel, None)
+        } else {
+            self.paths
+                .iter()
+                .filter(|p| crate::indexed::path_allowed(rel, std::slice::from_ref(p)))
+                .any(|p| {
+                    let root = (!p.is_empty() && p != b".").then_some(p.len());
+                    self.filters_pass(rel, root)
+                })
+        };
+        admitted && !crate::excluded_by_flags(self.o, flags)
+    }
+
+    /// The glob and type checks for `rel` below an operand of `root` bytes
+    /// (`None`: the whole root). Components above the operand, and the
+    /// operand itself, are exempt. Under `from_grep` the operand is checked as
+    /// grep does: a named file against every glob, a named directory only
+    /// against a directory-only glob (`--exclude-dir`); its parents never.
+    /// Types never apply to an operand.
+    fn filters_pass(&self, rel: &[u8], root: Option<usize>) -> bool {
+        let from_grep = self.o.from_grep;
+        // `--exclude-files` skips files only, never a directory of that name
+        if (from_grep || root != Some(rel.len()))
+            && let Some(ov) = &self.exclude_files
             && ov.matched(as_path(rel), false).is_ignore()
         {
             return false;
         }
         let mut decided = false;
         if let Some(ov) = &self.overrides {
-            let m = ov.matched(as_path(rel), false);
-            if m.is_ignore() {
-                return false;
+            if from_grep || root != Some(rel.len()) {
+                let m = ov.matched(as_path(rel), false);
+                if m.is_ignore() {
+                    return false;
+                }
+                decided = m.is_whitelist();
             }
-            decided = m.is_whitelist();
             let mut end = 0;
             while let Some(k) = rel[end..].iter().position(|&b| b == b'/') {
                 end += k;
-                if ov.matched(as_path(&rel[..end]), true).is_ignore() {
-                    return false;
+                let dir = as_path(&rel[..end]);
+                match root {
+                    Some(n) if end < n => {}
+                    Some(n) if end == n => {
+                        if from_grep
+                            && self
+                                .dir_excludes
+                                .as_ref()
+                                .is_some_and(|d| d.matched(dir, true).is_ignore())
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if ov.matched(dir, true).is_ignore() {
+                            return false;
+                        }
+                    }
                 }
                 end += 1;
             }
         }
         if !decided
+            && root != Some(rel.len())
             && let Some(t) = &self.types
             && t.matched(as_path(rel), false).is_ignore()
         {
             return false;
         }
-        !crate::excluded_by_flags(self.o, flags)
+        true
     }
 
     /// A selected, searchable file's prior order: source 0, demoted 2,
@@ -285,5 +332,75 @@ mod tests {
         assert_eq!(docs.reaches(b"src", UNKNOWN), Reach::No);
         assert_eq!(docs.reaches(b"", UNKNOWN), Reach::Dir);
         assert_eq!(docs.reaches(b"docs/a", UNKNOWN), Reach::Dir);
+    }
+
+    fn selects_with(o: &Options, paths: &[&[u8]], rel: &[u8]) -> bool {
+        let sel = Selection::new(o, paths.iter().map(|p| p.to_vec()).collect()).unwrap();
+        sel.selects(rel, FileFlags::default())
+    }
+
+    #[test]
+    fn a_glob_does_not_apply_to_a_named_directory_but_applies_below_it() {
+        let o = Options {
+            globs: vec!["!src/".into()],
+            ..Default::default()
+        };
+        assert!(selects_with(&o, &[b"src"], b"src/a.rs"));
+        let o = Options {
+            globs: vec!["!x/".into()],
+            ..Default::default()
+        };
+        assert!(!selects_with(&o, &[b"src"], b"src/x/a.rs"));
+    }
+
+    #[test]
+    fn a_glob_or_type_does_not_apply_to_a_named_file() {
+        let o = Options {
+            globs: vec!["*.rs".into()],
+            ..Default::default()
+        };
+        assert!(selects_with(&o, &[b"Cargo.toml"], b"Cargo.toml"));
+        assert!(!selects_with(&o, &[b"src"], b"src/b.py"));
+        let o = Options {
+            types: vec!["py".into()],
+            ..Default::default()
+        };
+        assert!(selects_with(&o, &[b"src/a.rs"], b"src/a.rs"));
+    }
+
+    #[test]
+    fn from_grep_applies_the_globs_to_named_paths() {
+        let o = Options {
+            globs: vec!["*.rs".into()],
+            from_grep: true,
+            ..Default::default()
+        };
+        assert!(!selects_with(&o, &[b"src/b.py"], b"src/b.py"));
+        let o = Options {
+            globs: vec!["!src/".into()],
+            from_grep: true,
+            ..Default::default()
+        };
+        assert!(!selects_with(&o, &[b"src"], b"src/a.rs"));
+    }
+
+    #[test]
+    fn from_grep_exclude_dir_ignores_the_parents_of_a_named_file() {
+        let o = Options {
+            globs: vec!["!py/".into()],
+            from_grep: true,
+            ..Default::default()
+        };
+        assert!(selects_with(&o, &[b"py/b.py"], b"py/b.py"));
+    }
+
+    #[test]
+    fn from_grep_exclude_glob_does_not_apply_to_a_named_directory() {
+        let o = Options {
+            globs: vec!["!*.d".into()],
+            from_grep: true,
+            ..Default::default()
+        };
+        assert!(selects_with(&o, &[b"conf.d"], b"conf.d/x.txt"));
     }
 }

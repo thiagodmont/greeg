@@ -1005,6 +1005,7 @@ fn build_options(c: &Common, pattern: String, paths: Vec<PathBuf>) -> Result<Opt
         }
     };
     Ok(Options {
+        from_grep: c.from_grep,
         pattern,
         fixed_strings: c.fixed_strings,
         case_insensitive: c.ignore_case && !c.case_sensitive,
