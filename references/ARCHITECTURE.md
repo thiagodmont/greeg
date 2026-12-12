@@ -977,8 +977,16 @@ one file can answer differently. Also:
 A `--budget 0` content search (text, `--json=rg` or `--json=greeg`, without
 `--max-bytes`, `--explain` or `--matching discover`)
 writes each matched file once the files before it in path order are written,
-so memory is bounded by the files in flight instead of the matches: a broad
-query on TypeScript keeps about 200 MB instead of 1.7 GB. Files are read by
+so memory is bounded by the files in flight, each holding at most 1,024
+match records plus its source bytes, whatever the number of matches printed:
+a broad query on TypeScript keeps about 200 MB instead of 1.7 GB. A file with
+more matches than that is handed over in parts while it is searched: the
+worker on the next file in path order sends its parts to the writer as it goes,
+and a worker on a later file waits with one part held. A part keeps back its
+last lines, the next matches its after-context can reach, so context is
+printed once and a context line that matches is shown as a match. A native
+`begin` shows the file's whole count, so a file that fills its first part is
+counted once more before it is handed over. Files are read by
 several threads, in chunks of 32, and at most a few chunks are held ahead of
 the one being written. A scan of one root reads while it walks, its walk
 sorted by name, and the walk stops when the output fails. Several roots are

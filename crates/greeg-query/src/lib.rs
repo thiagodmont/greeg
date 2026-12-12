@@ -107,6 +107,9 @@ pub struct Options {
     /// grep's `--include`/`--exclude`/`--exclude-dir` do. Otherwise filters
     /// never apply to a named path, as in ripgrep.
     pub from_grep: bool,
+    /// A streamed file split into parts is counted in a second pass, so
+    /// each part carries [`Part::file_total`].
+    pub count_parts: bool,
 }
 
 impl Default for Options {
@@ -151,6 +154,7 @@ impl Default for Options {
             sort_path: false,
             keep_lines: 0,
             from_grep: false,
+            count_parts: false,
         }
     }
 }
@@ -422,6 +426,41 @@ impl Encoding {
     }
 }
 
+/// Matched lines a streamed file hands over at once, held back ones included.
+pub const PART_LINES: usize = 1024;
+
+/// Where one part of a file's matches lies among its parts. A file that is
+/// not split is one part that is both first and last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub first: bool,
+    pub last: bool,
+    /// Matched lines of the whole file (after `--kind`). A whole file always
+    /// carries it; a split file's parts only with [`Options::count_parts`],
+    /// and 0 otherwise.
+    pub file_total: usize,
+    /// The matched lines that follow this part's last line, as many as its
+    /// after-context reaches: they are printed with the next part.
+    pub next_matches: Vec<u32>,
+}
+
+impl Default for Part {
+    fn default() -> Part {
+        Part {
+            first: true,
+            last: true,
+            file_total: 0,
+            next_matches: Vec::new(),
+        }
+    }
+}
+
+impl Part {
+    pub fn is_whole(&self) -> bool {
+        self.first && self.last
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileResult {
     /// Root-relative path bytes (`greeg_index::rel`).
@@ -535,6 +574,9 @@ pub struct DefSummary {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// The most match records held at once while one search ran (tests only).
+    #[cfg(test)]
+    pub max_held: usize,
     pub files_walked: usize,
     pub files_searched: usize,
     /// Bytes searched, as decoded and without a UTF-8 BOM, as ripgrep counts;
@@ -1847,6 +1889,25 @@ pub(crate) fn process_file(
     buf: &mut Vec<u8>,
     kind_of: Option<SpanKindOf>,
 ) -> Option<FileResult> {
+    process_file_parts(cx, path, rel, below, searcher, buf, kind_of, None).map(|(f, _)| f)
+}
+
+/// Takes a part of a file's matches and the file's text.
+pub(crate) type PartPut<'a> = dyn FnMut(FileResult, Part, &[u8]) + 'a;
+
+/// [`process_file`], handing an unbudgeted file's matches to `put` in parts
+/// of at most [`PART_LINES`] while it is searched; the last part is returned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_file_parts(
+    cx: &Ctx,
+    path: &Path,
+    rel: Vec<u8>,
+    below: Option<(&Arc<Tree>, &[u8])>,
+    searcher: &mut Searcher,
+    buf: &mut Vec<u8>,
+    kind_of: Option<SpanKindOf>,
+    put: Option<&mut PartPut>,
+) -> Option<(FileResult, Part)> {
     let o = cx.o;
     cx.stats.searched.fetch_add(1, Relaxed);
     // Path-derived exclusions are cheap enough to apply before reading.
@@ -1996,6 +2057,152 @@ pub(crate) fn process_file(
         let score = kind.weight() * prior * exact_boost(kind, exact);
         Some((lh, le, kind, exact, score))
     };
+    let to_hit = |(lh, le, kind, exact, score): Scored| -> Hit {
+        let ls = lh.line_start;
+        let (ms, me) = lh.subs[lh.primary];
+        let line_bytes = &src[ls as usize..le];
+        let raw = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes).into();
+        Hit {
+            line: lh.line,
+            line_start: ls,
+            match_start: ms,
+            match_end: me,
+            submatches: several(lh.subs),
+            kind,
+            chain: Box::default(),
+            def_idx: None,
+            score,
+            exact,
+            raw,
+        }
+    };
+    // a kind filter classifies every occurrence before the cap and the counts;
+    // a minified file is never classified, so its lines are all identifiers
+    let filtering = !o.kinds.is_empty() && (cx.filter_kinds || kind_of.is_some());
+    let minified = filtering
+        && content_flags(&body[..body.len().min(65536)], src.len() as u64).has(FileFlags::MINIFIED);
+    let file_kinds = ScanKinds::new(lang, src, src.len());
+    let filter_kind = |ms: u32, me: u32, ls: u32| match kind_of {
+        _ if minified => HitKind::Ident,
+        Some(k) => k(src, ms, me, ls),
+        None => file_kinds.kind(ms, me, ls),
+    };
+    let meta_cell = std::cell::OnceCell::new();
+    let meta = || {
+        *meta_cell.get_or_init(|| {
+            let md = f.metadata().ok();
+            let size = md.as_ref().map(|m| m.len()).unwrap_or(src.len() as u64);
+            let modified = md.and_then(|m| m.modified().ok());
+            let mtime = modified
+                .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let age_days = modified
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .map(|d| d.as_secs_f32() / 86400.0)
+                .unwrap_or(365.0);
+            (size, age_days, mtime)
+        })
+    };
+    // an unbudgeted file hands its lines over in parts while it is searched
+    let splitting = put.is_some() && !ranked && !count_only && o.budget == 0;
+    let put = std::cell::RefCell::new(put);
+    // lines kept back from a part: the next matches its after-context can reach
+    let held_back = o.context.unwrap_or(o.after).clamp(1, PART_LINES / 2);
+    let (started, excluded) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let (sent, sent_lines) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+    let file_total = std::cell::Cell::new(0usize);
+    let shell = |hits: Vec<Hit>,
+                 kinds: [u32; 9],
+                 total_unfiltered: usize,
+                 last: bool,
+                 next_matches: Vec<u32>|
+     -> (FileResult, Part) {
+        let (flags, prior) = file_of();
+        let (size, age_days, mtime) = meta();
+        let first = sent.get() == 0;
+        let part = Part {
+            first,
+            last,
+            file_total: file_total.get(),
+            next_matches,
+        };
+        let file = FileResult {
+            rel: rel.clone(),
+            path: path.to_path_buf(),
+            lang,
+            flags,
+            size,
+            age_days,
+            mtime,
+            prior,
+            total: hits.len(),
+            hits,
+            total_unfiltered,
+            kinds,
+            dropped: None,
+            defs: Vec::new(),
+            refined: false,
+            file_id: None,
+            src: None,
+            bom: bom as u32,
+            searched: if first { body.len() as u64 } else { 0 },
+            binary_offset: nul.map(|p| (bom + p) as u64),
+            encoding,
+            below: below.map(|(tree, sub)| (tree.clone(), sub.to_vec())),
+        };
+        (file, part)
+    };
+    // the file's matched lines, counted alone: a native `begin` shows them first
+    let count_pass = || -> usize {
+        let mut sb = SearcherBuilder::new();
+        sb.line_number(true)
+            .multi_line(o.multiline)
+            .bom_sniffing(false);
+        let mut counter = CollectSink::new(cx.matcher, lang, 1, false, o.multiline);
+        counter.base = bom as u32;
+        if filtering {
+            counter.filter = Some((&filter_kind, &o.kinds));
+        }
+        let _ = sb.build().search_slice(cx.matcher, body, &mut counter);
+        counter.total
+    };
+    let mut part_spill = |held: &mut Vec<LineHit>| {
+        #[cfg(test)]
+        cx.stats.max_held.fetch_max(held.len(), Relaxed);
+        if !started.replace(true) {
+            let (flags, _) = file_of();
+            if flags.has(FileFlags::BINARY) {
+                cx.stats.binary.fetch_add(1, Relaxed);
+            }
+            excluded.set(
+                flags.has(FileFlags::BINARY) || need_path_flags && excluded_by_flags(o, flags),
+            );
+            if o.count_parts {
+                file_total.set(count_pass());
+            }
+        }
+        let take = held.len().saturating_sub(held_back);
+        let next: Vec<u32> = held[take..].iter().map(|l| l.line).collect();
+        let mut hits = Vec::with_capacity(take);
+        let mut kinds = [0u32; 9];
+        for lh in held.drain(..take) {
+            if let Some(l) = score_line(lh, src.len()) {
+                kinds[l.2.idx()] += 1;
+                hits.push(to_hit(l));
+            }
+        }
+        if excluded.get() || hits.is_empty() {
+            return;
+        }
+        let n = hits.len();
+        let (file, part) = shell(hits, kinds, n, false, next);
+        sent.set(sent.get() + 1);
+        sent_lines.set(sent_lines.get() + n);
+        if let Some(put) = put.borrow_mut().as_mut() {
+            put(file, part, src);
+        }
+    };
     let lead = if cx.refill { MAX_HITS_PER_FILE } else { 0 };
     let mut lines = Lines {
         held: Vec::new(),
@@ -2030,19 +2237,12 @@ pub(crate) fn process_file(
         sink.spill_at = SPILL_LINES.max(lead + MAX_DEFS_PER_FILE + 2 * o.keep_lines);
         sink.spill = Some(&mut spill);
     }
+    if splitting {
+        sink.spill_at = PART_LINES;
+        sink.spill = Some(&mut part_spill);
+    }
     sink.base = bom as u32;
     sink.first_only = o.mode == Mode::Files;
-    // a kind filter classifies every occurrence before the cap and the counts;
-    // a minified file is never classified, so its lines are all identifiers
-    let filtering = !o.kinds.is_empty() && (cx.filter_kinds || kind_of.is_some());
-    let minified = filtering
-        && content_flags(&body[..body.len().min(65536)], src.len() as u64).has(FileFlags::MINIFIED);
-    let file_kinds = ScanKinds::new(lang, src, src.len());
-    let filter_kind = |ms: u32, me: u32, ls: u32| match kind_of {
-        _ if minified => HitKind::Ident,
-        Some(k) => k(src, ms, me, ls),
-        None => file_kinds.kind(ms, me, ls),
-    };
     if filtering {
         sink.filter = Some((&filter_kind, &o.kinds));
     }
@@ -2068,6 +2268,23 @@ pub(crate) fn process_file(
         total_all,
         ..
     } = sink;
+    #[cfg(test)]
+    cx.stats.max_held.fetch_max(rest.len(), Relaxed);
+    if started.get() {
+        if excluded.get() {
+            return None;
+        }
+        let mut hits = Vec::with_capacity(rest.len());
+        let mut kinds = [0u32; 9];
+        for lh in rest {
+            if let Some(l) = score_line(lh, src.len()) {
+                kinds[l.2.idx()] += 1;
+                hits.push(to_hit(l));
+            }
+        }
+        let unfiltered = total_all.saturating_sub(sent_lines.get());
+        return Some(shell(hits, kinds, unfiltered, true, Vec::new()));
+    }
     let t_cls = Instant::now();
     // Only matched files pay for flags, metadata and classification.
     let (flags, prior) = file_of();
@@ -2079,17 +2296,7 @@ pub(crate) fn process_file(
     if need_path_flags && excluded_by_flags(o, flags) {
         return None;
     }
-    let md = f.metadata().ok();
-    let size = md.as_ref().map(|m| m.len()).unwrap_or(src.len() as u64);
-    let modified = md.and_then(|m| m.modified().ok());
-    let mtime = modified
-        .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let age_days = modified
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .map(|d| d.as_secs_f32() / 86400.0)
-        .unwrap_or(365.0);
+    let (size, age_days, mtime) = meta();
     // classification for display: lexed up to the last matched line
     let shown_end = rest
         .last()
@@ -2108,26 +2315,7 @@ pub(crate) fn process_file(
         near,
         ..
     } = lines;
-    let mut hits = Vec::with_capacity(held.len());
-    for (lh, le, kind, exact, score) in held {
-        let ls = lh.line_start;
-        let (ms, me) = lh.subs[lh.primary];
-        let line_bytes = &src[ls as usize..le];
-        let raw = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes).into();
-        hits.push(Hit {
-            line: lh.line,
-            line_start: ls,
-            match_start: ms,
-            match_end: me,
-            submatches: several(lh.subs),
-            kind,
-            chain: Box::default(),
-            def_idx: None,
-            score,
-            exact,
-            raw,
-        });
-    }
+    let hits: Vec<Hit> = held.into_iter().map(to_hit).collect();
     if crate::shape::identifier_query(o) {
         dropped.near_names = near
             .into_iter()
@@ -2142,7 +2330,7 @@ pub(crate) fn process_file(
     if hits.is_empty() {
         return None;
     }
-    Some(FileResult {
+    let file = FileResult {
         rel,
         path: path.to_path_buf(),
         lang,
@@ -2165,7 +2353,12 @@ pub(crate) fn process_file(
         binary_offset: nul.map(|p| (bom + p) as u64),
         encoding,
         below: below.map(|(tree, sub)| (tree.clone(), sub.to_vec())),
-    })
+    };
+    let part = Part {
+        file_total: total,
+        ..Part::default()
+    };
+    Some((file, part))
 }
 
 /// A ranked answer of at most three files shows every line its budget
@@ -2659,6 +2852,9 @@ pub fn take_unreadable(limit: usize) -> (Vec<Unreadable>, usize) {
 
 #[derive(Default)]
 pub(crate) struct StatsAcc {
+    /// The most match records held at once by one file of this search.
+    #[cfg(test)]
+    pub(crate) max_held: AtomicUsize,
     pub(crate) searched: AtomicUsize,
     pub(crate) bytes: std::sync::atomic::AtomicU64,
     pub(crate) binary: AtomicUsize,
@@ -2796,10 +2992,10 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
     let streaming = out.is_some();
     let handed = std::cell::Cell::new(0usize);
     let mut out = out;
-    let mut counted = |fr: FileResult| -> Result<()> {
+    let mut counted = |fr: FileResult, part: Part| -> Result<()> {
         handed.set(handed.get() + 1);
         match out.as_mut() {
-            Some(sink) => sink(fr),
+            Some(sink) => sink(fr, part),
             None => Ok(()),
         }
     };
@@ -3000,7 +3196,9 @@ fn scan_streamed(
             .bom_sniffing(false);
         (sb.build(), Vec::<u8>::with_capacity(256 * 1024))
     };
-    let read = |(searcher, buf): &mut (Searcher, Vec<u8>), (bytes, at, base): Found| {
+    let read = |(searcher, buf): &mut (Searcher, Vec<u8>),
+                (bytes, at, base): Found,
+                put: &mut dyn FnMut((FileResult, Part))| {
         let p = greeg_index::rel::as_path(&bytes);
         let rel = bytes[at as usize..].to_vec();
         let below = base.map(|i| {
@@ -3009,13 +3207,16 @@ fn scan_streamed(
                 std::os::unix::ffi::OsStrExt::as_bytes(p.strip_prefix(b).unwrap_or(p).as_os_str());
             (tree, sub)
         });
-        let fr = process_file(cx, p, rel, below, searcher, buf, None)?;
-        cx.stats.matched.fetch_add(1, Relaxed);
-        Some(fr)
+        let mut part = |f, part, _: &[u8]| put((f, part));
+        let last = process_file_parts(cx, p, rel, below, searcher, buf, None, Some(&mut part));
+        if let Some(last) = last {
+            cx.stats.matched.fetch_add(1, Relaxed);
+            put(last);
+        }
     };
-    let mut emit = |fr: FileResult| -> Result<()> {
-        add_file_stats(&mut stats, &fr, o);
-        sink(fr)
+    let mut emit = |(fr, part): (FileResult, Part)| -> Result<()> {
+        add_part_stats(&mut stats, &fr, part.first, o);
+        sink(fr, part)
     };
     let roots = walk_roots(o);
     if roots.len() == 1 {
@@ -3057,7 +3258,7 @@ fn scan_streamed(
                 let _ = tx.send(batch);
             });
             let files = rx.into_iter().flatten();
-            ordered::run(
+            ordered::run_parts(
                 files,
                 threads,
                 threads * 4,
@@ -3092,7 +3293,7 @@ fn scan_streamed(
         });
         let mut found = found.into_inner().unwrap();
         found.sort_by(|a, b| shape::path_order(&a.0[a.1 as usize..], &b.0[b.1 as usize..]));
-        ordered::run(
+        ordered::run_parts(
             found.into_iter(),
             threads,
             threads * 4,
@@ -3115,7 +3316,9 @@ fn scan_streamed(
 }
 
 /// Where a streamed answer goes, one matched file at a time in path order.
-pub type FileSink<'a> = &'a mut dyn FnMut(FileResult) -> Result<()>;
+///
+/// A file with many matches comes as several calls, its parts in line order.
+pub type FileSink<'a> = &'a mut dyn FnMut(FileResult, Part) -> Result<()>;
 
 /// A streamed answer that failed after some of it was written.
 pub const INCOMPLETE: &str = "the index failed a check after output started; output is incomplete (the index will be rebuilt)";
@@ -3136,14 +3339,19 @@ pub(crate) fn finish_stats(
 
 /// Count one matched file into `stats`.
 pub(crate) fn add_file_stats(stats: &mut Stats, f: &FileResult, o: &Options) {
-    stats.files_matched += 1;
+    add_part_stats(stats, f, true, o);
+}
+
+/// Count one part of a matched file into `stats`: the file itself once.
+pub(crate) fn add_part_stats(stats: &mut Stats, f: &FileResult, first: bool, o: &Options) {
+    stats.files_matched += usize::from(first);
     stats.total_hits += f.total;
     stats.total_unfiltered += f.total_unfiltered;
     for k in 0..9 {
         stats.by_kind[k] += f.kinds[k] as usize;
     }
     if f.flags.demoted() && !o.all {
-        stats.demoted_files += 1;
+        stats.demoted_files += usize::from(first);
         stats.demoted_hits += f.total;
     }
     if f.flags.has(FileFlags::MINIFIED) {
@@ -3166,6 +3374,10 @@ pub(crate) fn finish_acc(stats: &mut Stats, acc: &StatsAcc, t0: Instant) {
     stats.cpu_read_ms = acc.read_ns.load(Relaxed) as f64 / 1e6;
     stats.cpu_search_ms = acc.search_ns.load(Relaxed) as f64 / 1e6;
     stats.cpu_classify_ms = acc.classify_ns.load(Relaxed) as f64 / 1e6;
+    #[cfg(test)]
+    {
+        stats.max_held = acc.max_held.load(Relaxed);
+    }
 }
 
 /// Is the pattern a bare identifier (so name-based rungs apply)?
@@ -4286,6 +4498,65 @@ mod tests {
             use_index: false,
             ..Default::default()
         }
+    }
+
+    /// A directory holding `big.txt` of 200,000 `x` lines, and options
+    /// searching it for `x` without a budget.
+    fn big_parts_tree(name: &str) -> Options {
+        let root = std::env::temp_dir().join(format!("greeg-query-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let text: String = (0..200_000).map(|_| "x\n").collect();
+        fs::write(root.join("big.txt"), text).unwrap();
+        Options {
+            pattern: "x".into(),
+            root: root.clone(),
+            paths: vec![root],
+            use_index: false,
+            budget: 0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_unbudgeted_file_is_handed_over_in_bounded_parts() {
+        let o = Options {
+            count_parts: true,
+            ..big_parts_tree("parts")
+        };
+        let root = o.root.clone();
+        let mut parts: Vec<(usize, Vec<u32>, Part)> = Vec::new();
+        let r = scan_streamed_exact(&o, &mut |f, part| {
+            parts.push((f.hits.len(), f.hits.iter().map(|h| h.line).collect(), part));
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(parts.iter().all(|(n, ..)| *n <= PART_LINES));
+        let lines: Vec<u32> = parts
+            .iter()
+            .flat_map(|(_, l, _)| l.iter().copied())
+            .collect();
+        assert_eq!(lines, (1..=200_000).collect::<Vec<u32>>());
+        assert_eq!((r.stats.files_matched, r.stats.total_hits), (1, 200_000));
+        assert!(parts[0].2.first && parts.last().unwrap().2.last);
+        assert!(parts.iter().all(|(.., p)| p.file_total == 200_000));
+        assert!(r.stats.max_held > 0 && r.stats.max_held <= PART_LINES);
+    }
+
+    #[test]
+    fn a_split_file_is_not_counted_again_unless_asked() {
+        let o = big_parts_tree("parts-uncounted");
+        let mut parts: Vec<Part> = Vec::new();
+        let r = scan_streamed_exact(&o, &mut |_, part| {
+            parts.push(part);
+            Ok(())
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&o.root);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.file_total == 0));
+        assert_eq!((r.stats.files_matched, r.stats.total_hits), (1, 200_000));
     }
 
     #[test]

@@ -5936,3 +5936,180 @@ fn impact_diff_counts_the_unreadable_paths_of_all_its_searches() {
         }
     }
 }
+
+/// A file of `n` one-character lines named `big.txt`.
+fn big_file_fixture(n: usize) -> Fixture {
+    let f = empty_fixture();
+    w(&f.root.join("big.txt"), &"x\n".repeat(n));
+    f.indexed();
+    f
+}
+
+#[test]
+fn an_unbudgeted_file_past_one_part_prints_every_line_once() {
+    let f = big_file_fixture(200_000);
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["--budget", "0", "--no-ladder", "x"]);
+        let o = f.run(&args);
+        let out = String::from_utf8(o.stdout).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 200_000, "{args:?}");
+        assert_eq!(lines[0], "big.txt:1:x", "{args:?}");
+        assert_eq!(lines[199_999], "big.txt:200000:x", "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("200,000 hits · 1 files"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn json_rg_for_a_file_past_one_part_has_one_begin_and_one_end() {
+    let f = big_file_fixture(200_000);
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["--json=rg", "x"]);
+        let out = String::from_utf8(f.run(&args).stdout).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        let recs: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 200_003, "{args:?}");
+        assert_eq!(recs[0]["type"], "begin");
+        assert_eq!(recs[200_001]["type"], "end");
+        assert_eq!(recs[200_002]["type"], "summary");
+        for (i, r) in recs[1..=200_000].iter().enumerate() {
+            assert_eq!(r["type"], "match");
+            assert_eq!(r["data"]["line_number"], i as u64 + 1, "{args:?}");
+        }
+        let printed: usize = lines[..=200_000].iter().map(|l| l.len() + 1).sum();
+        let stats = &recs[200_001]["data"]["stats"];
+        assert_eq!(stats["matched_lines"], 200_000);
+        assert_eq!(stats["matches"], 200_000);
+        assert_eq!(stats["bytes_printed"], printed);
+    }
+}
+
+#[test]
+fn native_json_for_a_file_past_one_part_counts_its_lines_in_begin() {
+    let f = big_file_fixture(200_000);
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["--json", "--budget", "0", "--no-ladder", "x"]);
+        let out = String::from_utf8(f.run(&args).stdout).unwrap();
+        let recs: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let begins: Vec<_> = recs.iter().filter(|r| r["type"] == "begin").collect();
+        assert_eq!(begins.len(), 1, "{args:?}");
+        assert_eq!(begins[0]["data"]["matched_lines"], 200_000);
+        let matches: Vec<_> = recs.iter().filter(|r| r["type"] == "match").collect();
+        assert_eq!(matches.len(), 200_000, "{args:?}");
+        for (i, m) in matches.iter().enumerate() {
+            assert_eq!(m["data"]["line"], i as u64 + 1, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn context_across_a_part_boundary_prints_each_line_once() {
+    let f = empty_fixture();
+    let text: String = (1..=5000)
+        .map(|n| if n % 7 == 0 { "other\n" } else { "x\n" })
+        .collect();
+    w(&f.root.join("big.txt"), &text);
+    f.indexed();
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["-C", "1", "--budget", "0", "--no-ladder", "x"]);
+        let out = f.out(&args);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5000, "{args:?}");
+        for (i, l) in lines.iter().enumerate() {
+            let n = i + 1;
+            let sep = if n % 7 == 0 { '-' } else { ':' };
+            assert!(
+                l.starts_with(&format!("big.txt{sep}{n}{sep}")),
+                "{args:?}: line {n}: {l}"
+            );
+        }
+    }
+}
+
+#[test]
+fn json_context_across_a_part_boundary_writes_each_line_once() {
+    let f = empty_fixture();
+    let text: String = (1..=5000)
+        .map(|n| if n % 7 == 0 { "other\n" } else { "x\n" })
+        .collect();
+    w(&f.root.join("big.txt"), &text);
+    f.indexed();
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        for json in ["--json=rg", "--json"] {
+            let mut args = backend.clone();
+            args.extend([json, "-C", "1"]);
+            if json == "--json" {
+                args.extend(["--budget", "0"]);
+            }
+            args.extend(["--no-ladder", "x"]);
+            let out = f.out(&args);
+            let mut seen = Vec::new();
+            for l in out.lines() {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let kind = v["type"].as_str().unwrap();
+                if kind != "match" && kind != "context" {
+                    continue;
+                }
+                let d = if v["data"].is_object() {
+                    &v["data"]
+                } else {
+                    &v
+                };
+                let n = d["line_number"]
+                    .as_u64()
+                    .or_else(|| d["line"].as_u64())
+                    .unwrap();
+                let want = if n % 7 == 0 { "context" } else { "match" };
+                assert_eq!(kind, want, "{args:?}: line {n}");
+                seen.push(n);
+            }
+            let all: Vec<u64> = (1..=5000).collect();
+            assert_eq!(seen, all, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn after_context_past_the_held_back_matches_prints_them_as_matches() {
+    let f = big_file_fixture(3000);
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let mut args = backend.clone();
+        args.extend(["-A", "600", "--budget", "0", "--no-ladder", "x"]);
+        let out = f.out(&args);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3000, "{args:?}");
+        for (i, l) in lines.iter().enumerate() {
+            assert_eq!(*l, format!("big.txt:{}:x", i + 1), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_split_file_charges_its_header_once_in_the_estimate() {
+    let f = empty_fixture();
+    w(&f.root.join("a.txt"), &"x\n".repeat(1000));
+    w(&f.root.join("b.txt"), &"x\n".repeat(1001));
+    w(&f.root.join("c.txt"), &"x\n".repeat(200_000));
+    f.indexed();
+    for backend in [vec!["--no-index"], vec!["--fresh", "stat"]] {
+        let est = |file: &str| -> i64 {
+            let mut args = backend.clone();
+            args.extend(["--json", "--budget", "0", "--no-ladder", "x", file]);
+            let footer = json_footer(&f.run(&args).stdout);
+            footer["data"]["est_tokens"].as_i64().unwrap()
+        };
+        let (a, b, c) = (est("a.txt"), est("b.txt"), est("c.txt"));
+        assert_eq!(c - a, 199_000 * (b - a), "{backend:?}: {a} {b} {c}");
+    }
+}

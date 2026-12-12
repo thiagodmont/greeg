@@ -1061,6 +1061,7 @@ fn build_options(c: &Common, pattern: String, paths: Vec<PathBuf>) -> Result<Opt
         precise: c.precise,
         sort_path,
         keep_lines: 0,
+        count_parts: false,
     })
 }
 
@@ -2470,18 +2471,33 @@ fn render_body(w: &mut impl Write, r: &ScanResult, rep: &Report, fmt: Fmt) -> Re
 fn render_parity(w: &mut impl Write, r: &ScanResult, rep: &Report, fmt: Fmt) -> Result<()> {
     let mut first_file = true;
     for sf in &rep.files {
-        render_parity_file(w, &r.files[sf.file], sf, fmt, &mut first_file)?;
+        let part = greeg_query::Part::default();
+        render_parity_file(
+            w,
+            &r.files[sf.file],
+            sf,
+            &part,
+            fmt,
+            &mut first_file,
+            &mut 0,
+        )?;
     }
     Ok(())
 }
 
 /// One file of [`render_parity`]; `first_file` is whether none was written.
+///
+/// A part of a split file is written after its earlier parts: `last` is the
+/// last line written of the file so far, and the part's `next_matches` are
+/// the matched lines the next part writes, where this part's context stops.
 fn render_parity_file(
     w: &mut impl Write,
     f: &greeg_query::FileResult,
     sf: &ShownFile,
+    part: &greeg_query::Part,
     fmt: Fmt,
     first_file: &mut bool,
+    last: &mut u32,
 ) -> Result<()> {
     // the path as its bytes, as ripgrep writes it
     let prefix = |w: &mut dyn Write, ln: u32, sep: char| -> std::io::Result<()> {
@@ -2495,40 +2511,48 @@ fn render_parity_file(
         Ok(())
     };
     let has_ctx = sf.hits.iter().any(|sh| sh.context.is_some());
-    if has_ctx && !*first_file {
-        writeln!(w, "--")?;
+    if part.first {
+        if has_ctx && !*first_file {
+            writeln!(w, "--")?;
+        }
+        *first_file = false;
+        *last = 0;
     }
-    *first_file = false;
     let hit_lines: std::collections::BTreeSet<u32> =
         sf.hits.iter().map(|sh| f.hits[sh.hit].line).collect();
-    let mut last = 0u32;
     for sh in &sf.hits {
         let h = &f.hits[sh.hit];
         match &sh.context {
             Some((first, lines)) => {
-                if last > 0 && *first > last + 1 {
+                if *last > 0 && *first > *last + 1 {
                     writeln!(w, "--")?;
                 }
                 for (i, l) in lines.iter().enumerate() {
                     let ln = first + i as u32;
-                    if ln <= last {
+                    if ln <= *last {
                         continue;
+                    }
+                    if !hit_lines.contains(&ln) && part.next_matches.contains(&ln) {
+                        break;
                     }
                     prefix(w, ln, if hit_lines.contains(&ln) { ':' } else { '-' })?;
                     w.write_all(l)?;
                     writeln!(w)?;
-                    last = ln;
+                    *last = ln;
                 }
             }
             None => {
-                if h.line > last {
+                if h.line > *last {
                     prefix(w, h.line, ':')?;
                     w.write_all(&h.raw)?;
                     writeln!(w)?;
-                    last = h.line;
+                    *last = h.line;
                 }
             }
         }
+    }
+    if !part.last {
+        return Ok(());
     }
     if let Some(off) = f.binary_offset
         && fmt.from_grep
@@ -2834,7 +2858,16 @@ pub(crate) enum FileLine {
 }
 
 /// One file's shown lines in line order, explicit context merged.
-pub(crate) fn file_lines(r: &ScanResult, sf: &ShownFile) -> Vec<FileLine> {
+///
+/// A part of a split file continues after the earlier ones: `last` is the
+/// last line written of the file so far, and `next` are the matched lines the
+/// next part writes, where this part's trailing context stops.
+pub(crate) fn file_lines(
+    r: &ScanResult,
+    sf: &ShownFile,
+    last: &mut u32,
+    next: &[u32],
+) -> Vec<FileLine> {
     let f = &r.files[sf.file];
     let mut out = Vec::new();
     let mut hits: Vec<&greeg_query::shape::ShownHit> = sf.hits.iter().collect();
@@ -2847,7 +2880,6 @@ pub(crate) fn file_lines(r: &ScanResult, sf: &ShownFile) -> Vec<FileLine> {
         .iter()
         .map(|sh| (f.hits[sh.hit].line, sh.hit))
         .collect();
-    let mut last = 0u32;
     let line_of = |hi: usize| -> FileLine {
         let h = &f.hits[hi];
         let text = match src
@@ -2868,8 +2900,11 @@ pub(crate) fn file_lines(r: &ScanResult, sf: &ShownFile) -> Vec<FileLine> {
             (Some((first, lines)), Some(b)) if r.opts.explicit_context() => {
                 for (i, _) in lines.iter().enumerate() {
                     let ln = first + i as u32;
-                    if ln <= last {
+                    if ln <= *last {
                         continue;
+                    }
+                    if !hit_lines.contains_key(&ln) && next.contains(&ln) {
+                        break;
                     }
                     if let Some(&hi) = hit_lines.get(&ln) {
                         out.push(line_of(hi));
@@ -2880,13 +2915,13 @@ pub(crate) fn file_lines(r: &ScanResult, sf: &ShownFile) -> Vec<FileLine> {
                             end: e,
                         });
                     }
-                    last = ln;
+                    *last = ln;
                 }
             }
             _ => {
-                if h.line > last {
+                if h.line > *last {
                     out.push(line_of(sh.hit));
-                    last = h.line;
+                    *last = h.line;
                 }
             }
         }
@@ -2896,12 +2931,18 @@ pub(crate) fn file_lines(r: &ScanResult, sf: &ShownFile) -> Vec<FileLine> {
 
 /// One file's `match` and `context` records as ripgrep writes them, offsets
 /// counted past a UTF-8 BOM.
-fn json_hit_records(w: &mut dyn Write, r: &ScanResult, sf: &ShownFile) -> Result<JsonFile> {
+fn json_hit_records(
+    w: &mut dyn Write,
+    r: &ScanResult,
+    sf: &ShownFile,
+    last: &mut u32,
+    next: &[u32],
+) -> Result<JsonFile> {
     use serde_json::json;
     let f = &r.files[sf.file];
     let mut out = JsonFile::default();
     let bom = f.bom;
-    for line in file_lines(r, sf) {
+    for line in file_lines(r, sf, last, next) {
         let record = match line {
             FileLine::Match { hit, text } => {
                 let h = &f.hits[hit];
@@ -2955,28 +2996,64 @@ fn rg_json_file(
     sf: &ShownFile,
     acc: &mut RgPrinted,
 ) -> Result<()> {
+    let part = greeg_query::Part::default();
+    rg_json_part(w, r, sf, &part, &mut RgFile::default(), acc)
+}
+
+/// What one file's records add up to, for its `end`.
+#[derive(Default)]
+struct RgFile {
+    /// The last line written of the file so far.
+    last: u32,
+    searched: u64,
+    bytes: usize,
+    lines: usize,
+    matches: usize,
+}
+
+/// A part of a file's records: its `begin` with the first, its `end` with the last.
+fn rg_json_part(
+    w: &mut impl Write,
+    r: &ScanResult,
+    sf: &ShownFile,
+    part: &greeg_query::Part,
+    file: &mut RgFile,
+    acc: &mut RgPrinted,
+) -> Result<()> {
     use serde_json::json;
     let f = &r.files[sf.file];
     let mut buf = Vec::new();
-    serde_json::to_writer(
-        &mut buf,
-        &json!({"type":"begin","data":{"path":json_data(&f.rel)}}),
-    )?;
-    buf.push(b'\n');
-    let n = json_hit_records(&mut buf, r, sf)?;
+    if part.first {
+        *file = RgFile {
+            searched: f.searched,
+            ..RgFile::default()
+        };
+        serde_json::to_writer(
+            &mut buf,
+            &json!({"type":"begin","data":{"path":json_data(&f.rel)}}),
+        )?;
+        buf.push(b'\n');
+    }
+    let n = json_hit_records(&mut buf, r, sf, &mut file.last, &part.next_matches)?;
     w.write_all(&buf)?;
+    file.bytes += buf.len();
+    file.lines += n.lines;
+    file.matches += n.matches;
+    acc.bytes += buf.len();
+    acc.lines += n.lines;
+    acc.matches += n.matches;
+    if !part.last {
+        return Ok(());
+    }
     serde_json::to_writer(
         &mut *w,
         &json!({"type":"end","data":{"path":json_data(&f.rel),"binary_offset":f.binary_offset.map(|o| o - u64::from(f.bom)),"stats":{
             "elapsed":{"secs":0,"nanos":0,"human":"0.000000s"},
-            "searches":1,"searches_with_match":1,"bytes_searched":f.searched,
-            "bytes_printed":buf.len(),"matched_lines":n.lines,"matches":n.matches
+            "searches":1,"searches_with_match":1,"bytes_searched":file.searched,
+            "bytes_printed":file.bytes,"matched_lines":file.lines,"matches":file.matches
         }}}),
     )?;
     writeln!(w)?;
-    acc.bytes += buf.len();
-    acc.lines += n.lines;
-    acc.matches += n.matches;
     Ok(())
 }
 
