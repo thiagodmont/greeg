@@ -614,6 +614,18 @@ to keep it there.
   yet. The manifest is verified as of when its check or build began reading
   the tree, not when it was published, so a change made while either ran is
   found by the next check. Only `--fresh none` answers without a check.
+* **Files held open (macOS)**: macOS posts the content-modified event when a
+  file is closed, not when it is written, so the FSEvents check does not see
+  text a process writes to a file it keeps open. Three bounds limit that:
+  a file named on the command line is stat'd before the index answers; every
+  FSEvents check also stats the files the delta segments hold, whether or not
+  an event names their directory; and under `--fresh auto` the stat pass
+  answers in place of the event check once the last stat pass is more than
+  60 seconds old (`STAT_PASS_INTERVAL`, recorded in the manifest as
+  `stat_pass_unix_ms`; a manifest without it counts as never). `--explain`
+  shows the age of that stat pass when the event check answered. What
+  remains is this: text written to a file that is held open, was not named
+  and has not changed since the last rebuild is found within 60 seconds.
 
 Only "not found", a file on the way (`ENOTDIR`), a symlink on the way
 (`ELOOP`) or a path the tree cannot hold makes a known file deleted. Any

@@ -3766,6 +3766,68 @@ fn fsevents_answers_edits_and_falls_back_to_stat_when_events_are_lost() {
     check(6, true);
 }
 
+/// Text written to a file a process still holds open raises no event until
+/// the file is closed: a file named on the command line is stat'd, so the
+/// indexed answer finds it while the writer runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
+    let f = empty_fixture();
+    filler(&f);
+    w(&f.root.join("ho/log.txt"), "start\n");
+    f.indexed();
+    settle(&f.root);
+    let mut writer = Command::new("sh")
+        .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 30"])
+        .current_dir(&f.root)
+        .spawn()
+        .expect("start the writer");
+    let log = f.root.join("ho/log.txt");
+    for _ in 0..100 {
+        if fs::read_to_string(&log).unwrap().contains("needle_open") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let cutoff = [(
+        "GREEG_DEBUG_FSEVENTS_CUTOFF_MS",
+        std::ffi::OsStr::new("2000"),
+    )];
+    let o = f.run_env(
+        &["--fresh", "fsevents", "-c", "needle_open", "ho/log.txt"],
+        &cutoff,
+    );
+    let _ = writer.kill();
+    let _ = writer.wait();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ho/log.txt:1");
+}
+
+/// `--explain` shows the age of the last stat pass when the event check
+/// answered, and omits it when the stat pass did.
+#[cfg(target_os = "macos")]
+#[test]
+fn explain_shows_the_age_of_the_last_stat_pass_when_events_answered() {
+    let f = empty_fixture();
+    filler(&f);
+    f.indexed();
+    let cutoff = [(
+        "GREEG_DEBUG_FSEVENTS_CUTOFF_MS",
+        std::ffi::OsStr::new("5000"),
+    )];
+    // the stat pass records when it ran
+    let stat = f.err(&["hay", "--fresh", "stat", "--explain"]);
+    assert!(stat.contains("fresh stat "), "{stat}");
+    assert!(!stat.contains("stat pass"), "{stat}");
+    let o = f.run_env(&["hay", "--fresh", "fsevents", "--explain"], &cutoff);
+    let err = String::from_utf8_lossy(&o.stderr);
+    let age = err
+        .split_once("fresh fsevents (stat pass ")
+        .and_then(|(_, rest)| rest.split_once(" s ago)"))
+        .map(|(n, _)| n);
+    assert!(age.is_some_and(|n| n.parse::<u64>().is_ok()), "{err}");
+}
+
 /// `find` ranks files for a question in plain words: the file whose path,
 /// definitions and words hold its pieces comes first, a test file is demoted,
 /// filters apply, and an edit since the build counts.

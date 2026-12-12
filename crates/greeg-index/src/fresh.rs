@@ -144,6 +144,18 @@ fn fsevents_cutoff() -> Duration {
         .map_or(FSEVENTS_CUTOFF, Duration::from_millis)
 }
 
+/// Under `Mode::Auto` on macOS, a stat pass answers in place of the event
+/// check once the last one is older than this: the event check does not see a
+/// write to a file that stays open until it is closed.
+pub const STAT_PASS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Is the stat pass recorded at `recorded` (unix ms) older than
+/// `STAT_PASS_INTERVAL` at `now`? Never recorded (0) and recorded in the
+/// future, left by a clock that stepped back, are both stale.
+pub fn stat_pass_stale(recorded: u64, now: u64) -> bool {
+    recorded == 0 || recorded > now || now - recorded > STAT_PASS_INTERVAL.as_millis() as u64
+}
+
 /// A check that found nothing rewrites `verified_unix_ms` at most this often.
 pub const VERIFY_WRITE_MS: u64 = 1000;
 
@@ -753,7 +765,13 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     // ones the build could not list are tried; before `known`, which is the
     // cost of the whole index
     let unlisted = idx.unlisted_dirs();
-    if dirs.is_empty() && unlisted.is_empty() {
+    // a process that holds a file open writes to it without an event until it
+    // closes it: the files the deltas hold are stat'd on every check
+    let delta_files: Vec<(u32, &[u8], &FileRec)> = idx
+        .tracked_files()
+        .filter(|f| f.0 >= idx.base.n_files)
+        .collect();
+    if dirs.is_empty() && unlisted.is_empty() && delta_files.is_empty() {
         ch.ms = t.elapsed().as_secs_f64() * 1e3;
         return Some(ch);
     }
@@ -761,7 +779,21 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     let mut exhausted = false;
     let again = listable_again(root, Some(&tree), unlisted, &mut exhausted);
     ch.unreliable |= exhausted;
+    if dirs.is_empty() && again.is_empty() && delta_files.is_empty() {
+        ch.ms = t.elapsed().as_secs_f64() * 1e3;
+        return Some(ch);
+    }
     if dirs.is_empty() && again.is_empty() {
+        let st = stat_many(
+            Some(&tree),
+            Lookup::Refusing,
+            &delta_files,
+            |f| f.1,
+            tree::is_file,
+            threads,
+        );
+        let indexed = idx.base.n_files as usize + delta_files.len();
+        classify_all(&mut ch, idx.no_ino(), &delta_files, st, indexed);
         ch.ms = t.elapsed().as_secs_f64() * 1e3;
         return Some(ch);
     }
@@ -831,11 +863,12 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
         }
         false
     };
-    // stat files whose parent dir changed, or that live below a dir whose entries moved
+    // stat files whose parent dir changed, or that live below a dir whose entries moved,
+    // and the files the deltas hold
     let files: Vec<(u32, &[u8], &FileRec)> = k
         .files
         .iter()
-        .filter(|f| rels.contains(parent_of(f.1)) || under_moved(f.1))
+        .filter(|f| rels.contains(parent_of(f.1)) || under_moved(f.1) || f.0 >= idx.base.n_files)
         .copied()
         .collect();
     let st = stat_many(
@@ -874,7 +907,12 @@ fn event_rel<'a>(root: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
 /// another writer published, or the detached refresh of an answer-first
 /// query. FSEvents on large macOS trees, else the stat pass.
 pub fn explicit_mode(idx: &Index) -> Mode {
-    if cfg!(target_os = "macos") && idx.base.n_files >= 8000 {
+    // a stale stat pass runs now: it is the check that sees a file held open
+    // by a writer, and publishing it records the pass
+    if cfg!(target_os = "macos")
+        && idx.base.n_files >= 8000
+        && !stat_pass_stale(idx.manifest.stat_pass_unix_ms, now_ms())
+    {
         Mode::FsEvents
     } else {
         Mode::Stat
@@ -900,6 +938,49 @@ pub fn check(idx: &Index, root: &Path, mode: Mode, threads: usize) -> Option<Cha
         reresolve(idx, root, &mut ch);
     }
     Some(ch)
+}
+
+/// Stat each of `rels`, paths the caller names that the index holds live, and
+/// add to `ch.modified` those whose stamp differs from their record and that
+/// `ch` does not already list. A process that holds a file open changes it
+/// without an event, and a check that reads only events does not see it.
+pub fn stat_named(idx: &Index, root: &Path, rels: &[Vec<u8>], ch: &mut Changes) {
+    if rels.is_empty() {
+        return;
+    }
+    // one pass over the index, whatever the number of names
+    let wanted: HashSet<&[u8]> = rels.iter().map(|r| r.as_slice()).collect();
+    let held: HashMap<&[u8], (u32, &FileRec)> = idx
+        .live_files()
+        .filter(|(_, r, _)| wanted.contains(r))
+        .map(|(id, r, rec)| (r, (id, rec)))
+        .collect();
+    for rel in rels {
+        let Some(&(id, rec)) = held.get(rel.as_slice()) else {
+            continue;
+        };
+        if ch.modified.iter().any(|(m, _)| *m == id) || ch.deleted.contains(&id) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(root.join(as_path(rel))) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        let st = Stamp::of(&md);
+        if !st.same(&rec.stamp(), idx.no_ino()) {
+            ch.note(rel);
+            ch.modified.push((
+                id,
+                WalkedFile {
+                    rel: rel.clone(),
+                    stamp: st,
+                    dir: rec.dir,
+                },
+            ));
+        }
+    }
 }
 
 /// Add to `ch.modified` the unchanged files whose imports resolve to another
@@ -1143,6 +1224,7 @@ fn check_tree(idx: &Index, root: &Path, mode: Mode, threads: usize) -> Option<Ch
             // stat pass is cheaper below a few thousand files (measured 0.8 ms at 849).
             if cfg!(target_os = "macos")
                 && idx.base.n_files >= 8000
+                && !stat_pass_stale(idx.manifest.stat_pass_unix_ms, now_ms())
                 && let Some(c) = check_fsevents(idx, root, threads)
             {
                 return Some(c);
@@ -1185,8 +1267,13 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     if ch.is_empty() {
         let now = now_ms();
         // nothing to publish: refresh the verification stamp, at most once per second
+        // a stat pass is recorded even then, once the recorded one is older
+        // than the throttle: `STAT_PASS_INTERVAL` is read from it
+        let stat_due = ch.method == "stat"
+            && !verified_within(idx.manifest.stat_pass_unix_ms, now, VERIFY_WRITE_MS);
         if !ch.no_ino
             && !cursor_moves
+            && !stat_due
             && verified_within(idx.manifest.verified_unix_ms, now, VERIFY_WRITE_MS)
         {
             return Ok(0);
@@ -1204,6 +1291,9 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
         }
         // never a stamp from the future, even if the clock stepped back
         m.verified_unix_ms = m.verified_unix_ms.max(ch.checked_ms).min(now);
+        if ch.method == "stat" {
+            m.stat_pass_unix_ms = ch.checked_ms.min(now);
+        }
         if fsid != 0 {
             m.fsevents_id = fsid;
             m.fsevents_uuid = uuid;
@@ -1301,6 +1391,9 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
         m.stamp_mode = crate::STAMP_NO_INO.into();
     }
     m.verified_unix_ms = ch.checked_ms.min(now_ms());
+    if ch.method == "stat" {
+        m.stat_pass_unix_ms = ch.checked_ms.min(now_ms());
+    }
     if fsid != 0 {
         m.fsevents_id = fsid;
         m.fsevents_uuid = uuid;
@@ -1356,6 +1449,15 @@ pub fn rebuild_reason(idx: &Index, ch: &Changes) -> Option<RebuildReason> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_stat_pass_is_stale_when_never_run_old_or_from_the_future() {
+        let now = 10_000_000;
+        assert!(stat_pass_stale(0, now));
+        assert!(stat_pass_stale(now - 61_000, now));
+        assert!(stat_pass_stale(now + 5_000, now));
+        assert!(!stat_pass_stale(now - 1_000, now));
+    }
 
     #[test]
     fn an_event_path_is_relative_to_the_root_only_below_it() {

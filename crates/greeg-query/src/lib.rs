@@ -570,6 +570,9 @@ pub struct Stats {
     pub fresh_method: &'static str,
     pub fresh_ms: f64,
     pub fresh_changed: usize,
+    /// Whole seconds since the last stat pass, when the event check answered
+    /// and one is recorded (`Manifest::stat_pass_unix_ms`).
+    pub fresh_stat_pass_age_s: Option<u64>,
     /// Changed files answered from disk this query; the delta follows the answer.
     pub fresh_deferred: usize,
     /// The check found changes the index does not hold yet (files,
@@ -3246,7 +3249,11 @@ fn scan_ladder(o: &Options) -> Result<ScanResult> {
         && r.stats.fresh_method != "none"
         && r.stats.fresh_changed == 0
         && !r.stats.fresh_pending)
-        .then_some((r.stats.fresh_method, r.stats.fresh_ms));
+        .then_some((
+            r.stats.fresh_method,
+            r.stats.fresh_ms,
+            r.stats.fresh_stat_pass_age_s,
+        ));
     let settled;
     let o = match checked {
         Some(_) => {
@@ -3259,11 +3266,12 @@ fn scan_ladder(o: &Options) -> Result<ScanResult> {
         None => o,
     };
     let reuse = |r: &mut ScanResult| {
-        if let Some((method, ms)) = checked
+        if let Some((method, ms, age)) = checked
             && r.stats.source != "scan"
         {
             r.stats.fresh_method = method;
             r.stats.fresh_ms = ms;
+            r.stats.fresh_stat_pass_age_s = age;
         }
     };
     if o.word {

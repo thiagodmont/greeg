@@ -142,6 +142,12 @@ pub struct Manifest {
     pub fsevents_uuid: String,
     /// Last time the index was verified fresh (unix ms).
     pub verified_unix_ms: u64,
+    /// Last time a stat pass checked the tree (unix ms); 0 = never, as in
+    /// manifests written before it was recorded. FSEvents checks do not see
+    /// a write to a file that stays open, so `fresh` bounds the time between
+    /// stat passes (`STAT_PASS_INTERVAL`).
+    #[serde(default)]
+    pub stat_pass_unix_ms: u64,
     /// Number of delta segments currently applied.
     pub deltas: u32,
     pub tombstones: u32,
