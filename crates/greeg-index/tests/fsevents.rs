@@ -7,6 +7,7 @@ use greeg_index::Index;
 use greeg_index::build::{BuildOpts, build};
 use greeg_index::fresh::{self, Changes, Mode};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -250,6 +251,106 @@ fn fsevents_finds_what_a_directory_stamp_hides() {
         assert!(m.fsevents_id <= greeg_fsevents::current_id(), "{what}");
         assert_eq!(m.fsevents_uuid.len(), 36, "{what}");
     }
+
+    // a stat pass records when it ran, and a manifest without the field reads 0
+    let t = tree();
+    settle();
+    build_index(&t);
+    let before = greeg_index::now_ms();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Stat, 2).unwrap();
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    let after = greeg_index::now_ms();
+    let ran = greeg_index::read_manifest(&t.dir)
+        .unwrap()
+        .stat_pass_unix_ms;
+    assert!(
+        (before..=after).contains(&ran),
+        "{before} <= {ran} <= {after}"
+    );
+    let path = t.dir.join("manifest");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        json.as_object_mut()
+            .unwrap()
+            .remove("stat_pass_unix_ms")
+            .is_some()
+    );
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(
+        greeg_index::read_manifest(&t.dir)
+            .unwrap()
+            .stat_pass_unix_ms,
+        0
+    );
+
+    // a file a delta holds, written while a process keeps it open: no event
+    // names its directory until it is closed
+    let t = tree();
+    settle();
+    build_index(&t);
+    fs::write(t.root.join("f00.txt"), "hay again\n").unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Stat, 2).unwrap();
+    assert_eq!(
+        rels(ch.modified.iter().map(|(_, w)| w.rel.clone())),
+        ["f00.txt"]
+    );
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(t.root.join("f00.txt"))
+        .unwrap();
+    held.write_all(b"needle_open\n").unwrap();
+    held.sync_data().unwrap();
+    let ch = check(&t, "delta file held open");
+    if ch.method == "fsevents" {
+        assert_eq!(
+            rels(ch.modified.iter().map(|(_, w)| w.rel.clone())),
+            ["f00.txt"]
+        );
+    }
+    drop(held);
+
+    // `auto` runs the stat pass once the last one is over 60 s old, and the
+    // event check, which cannot see an open file, until then
+    let t = tree();
+    fs::create_dir(t.root.join("many")).unwrap();
+    for i in 0..8000 {
+        fs::write(t.root.join(format!("many/m{i:04}.txt")), "m\n").unwrap();
+    }
+    settle();
+    build_index(&t);
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(t.root.join("f01.txt"))
+        .unwrap();
+    held.write_all(b"needle_open\n").unwrap();
+    held.sync_data().unwrap();
+    let mut m = greeg_index::read_manifest(&t.dir).unwrap();
+    m.stat_pass_unix_ms = greeg_index::now_ms() - 61_000;
+    greeg_index::write_manifest(&t.dir, &m).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Auto, 2).unwrap();
+    assert_eq!(ch.method, "stat");
+    assert_eq!(
+        rels(ch.modified.iter().map(|(_, w)| w.rel.clone())),
+        ["f01.txt"]
+    );
+    m.stat_pass_unix_ms = greeg_index::now_ms() - 1_000;
+    greeg_index::write_manifest(&t.dir, &m).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    let ch = fresh::check(&idx, &t.root, Mode::Auto, 2).unwrap();
+    if ch.method != "fsevents" {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "recent stat pass: {} answered",
+            ch.method
+        );
+        eprintln!("recent stat pass: the stat pass answered ({})", ch.method);
+    }
+    drop(held);
 
     // a directory listed too soon, named by an event though its stamp did not
     // move: within 20 ms of its change, which one of a few builds reaches

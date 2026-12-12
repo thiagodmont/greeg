@@ -436,6 +436,8 @@ pub struct Opened {
     pub fresh_method: &'static str,
     pub fresh_ms: f64,
     pub fresh_changed: usize,
+    /// Whole seconds since the last stat pass, when the event check answered.
+    pub fresh_stat_pass_age_s: Option<u64>,
     /// Changes found but not applied (`open_fresh_deferred`): the caller
     /// searches these files itself and a detached refresh publishes the delta.
     pub pending: Option<fresh::Changes>,
@@ -646,9 +648,13 @@ fn open_fresh_with(
     // between). The reopened index may then lack the change this query saw,
     // so check it once more; bounded so two writers cannot ping-pong.
     for attempt in 0..2 {
-        let Some(ch) = fresh::check(&idx, &o.root, mode, stat_threads) else {
+        let Some(mut ch) = fresh::check(&idx, &o.root, mode, stat_threads) else {
             break;
         };
+        // a file named on the command line may be held open by a writer, which
+        // moves its stamp without an event: it is stat'd whatever the method
+        let named: Vec<Vec<u8>> = o.paths.iter().filter_map(|p| rel_of(&o.root, p)).collect();
+        fresh::stat_named(&idx, &o.root, &named, &mut ch);
         #[cfg(test)]
         CHECKS.with(|c| c.set(c.get() + 1));
         fresh_method = ch.method;
@@ -699,6 +705,12 @@ fn open_fresh_with(
         spawn_symbols(&o.root, &dir);
     }
     *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx.manifest.snapshot());
+    // the age of the last stat pass is shown when events answered; none is
+    // recorded (0) or one from the future has no age
+    let recorded = idx.manifest.stat_pass_unix_ms;
+    let now = greeg_index::now_ms();
+    let fresh_stat_pass_age_s = (fresh_method == "fsevents" && recorded != 0 && recorded <= now)
+        .then(|| (now - recorded) / 1000);
     // a phase-1-only index answers gram queries; symbols arrive when the build finishes
     Ok(Ok(Opened {
         idx,
@@ -706,6 +718,7 @@ fn open_fresh_with(
         fresh_method,
         fresh_ms: t_fresh.elapsed().as_secs_f64() * 1e3,
         fresh_changed,
+        fresh_stat_pass_age_s,
         pending,
     }))
 }
@@ -729,6 +742,7 @@ pub(crate) fn try_index(
         fresh_method: op.fresh_method,
         fresh_ms: op.fresh_ms,
         fresh_changed: op.fresh_changed,
+        fresh_stat_pass_age_s: op.fresh_stat_pass_age_s,
         fresh_pending: op.pending.is_some(),
         ..Default::default()
     };
@@ -1398,6 +1412,88 @@ mod tests {
         );
         // marking the index would have created its directory
         assert!(!base.join("index").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A file named on the command line is stat'd whatever the check found:
+    /// a writer that holds it open moves its stamp without an event.
+    #[test]
+    fn a_named_file_whose_stamp_moved_is_answered_from_disk() {
+        use greeg_index::build::{BuildOpts, build};
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("greeg-named-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let log = root.join("src/log.txt");
+        fs::write(&log, "start\n").unwrap();
+        for i in 0..60 {
+            fs::write(root.join(format!("src/f{i}.txt")), "hay\n").unwrap();
+        }
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let o = Options {
+            root: root.clone(),
+            index_dir: Some(greeg_index::repo_of(&dir).to_path_buf()),
+            fresh: Fresh::Auto,
+            pattern: "needle_open".into(),
+            paths: vec![log.clone()],
+            ..Default::default()
+        };
+        // directories written with the build can read as touched until a query records them
+        open_fresh(&o, 1).unwrap().expect("index opened");
+        // size and change time move, the modification time is put back
+        let saved = base.join("saved");
+        fs::write(&saved, "").unwrap();
+        let touch = |from: &Path, to: &Path| {
+            let st = std::process::Command::new("touch")
+                .arg("-r")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        touch(&log, &saved);
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(b"needle_open\n").unwrap();
+        f.sync_data().unwrap();
+        touch(&saved, &log);
+
+        // the named-file stat finds it with no changes from the check
+        let idx = Index::open(&dir).unwrap();
+        let mut ch = fresh::Changes::default();
+        fresh::stat_named(&idx, &root, &[b"src/log.txt".to_vec()], &mut ch);
+        assert_eq!(ch.modified.len(), 1);
+        assert_eq!(ch.modified[0].1.rel, b"src/log.txt");
+        let mut again = fresh::Changes {
+            modified: ch.modified.clone(),
+            ..Default::default()
+        };
+        fresh::stat_named(&idx, &root, &[b"src/log.txt".to_vec()], &mut again);
+        assert_eq!(
+            again.modified.len(),
+            1,
+            "a file already listed is not added twice"
+        );
+
+        let op = open_fresh_deferred(&o, 1).unwrap().expect("index opened");
+        let pending = op.pending.expect("the change is deferred");
+        assert!(
+            pending
+                .modified
+                .iter()
+                .any(|(_, w)| w.rel == b"src/log.txt")
+        );
+        let r = crate::scan(&o).unwrap();
+        assert_eq!(r.stats.total_hits, 1);
+        drop(f);
         let _ = fs::remove_dir_all(&base);
     }
 
