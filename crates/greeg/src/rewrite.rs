@@ -767,6 +767,11 @@ pub(crate) fn posix_regex(p: &str, extended: bool) -> Result<String, String> {
                 }
                 None => out.push_str("\\{"),
             },
+            '(' if extended && c.get(i) == Some(&'?') => {
+                return Err(
+                    "a `(?` group reads differently in GNU grep, BSD grep and ugrep".into(),
+                );
+            }
             '(' if extended => {
                 out.push('(');
                 depth += 1;
@@ -1468,6 +1473,8 @@ mod tests {
         for (posix, extended, why) in [
             ("\\(a\\)\\1", false, "back-reference"),
             ("(a)\\1", true, "back-reference"),
+            ("(?:foo|bar)baz", true, "`(?` group"),
+            ("(?i)foo", true, "`(?` group"),
             ("\\d+", true, "not grep syntax"),
             ("a\\", false, "trailing backslash"),
             ("[abc", false, "unterminated"),
