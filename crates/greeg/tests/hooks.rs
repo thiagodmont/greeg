@@ -270,19 +270,43 @@ fn a_pipeline_into_a_writer_is_declined() {
 #[test]
 fn rewritten_queries_keep_exact_hits_and_misses_on_both_backends() {
     let f = Fixture::new();
+    fs::create_dir_all(f.0.join("tree/src")).unwrap();
+    fs::create_dir_all(f.0.join("tree/docs")).unwrap();
+    fs::write(f.0.join("tree/src/a.rs"), "needle here\n").unwrap();
+    fs::write(f.0.join("tree/src/b.py"), "needle there\n").unwrap();
+    fs::write(f.0.join("tree/docs/n.txt"), "needle docs\n").unwrap();
     let build = f.command(BIN).args(["index", "--quiet"]).output().unwrap();
     assert!(build.status.success(), "{build:?}");
     for agent in ["claude", "codex"] {
         for indexed in [false, true] {
             for (command, expected, status) in [
-                ("rg -l needle", "file.rs\n", 0),
-                ("rg -c needle", "file.rs:1\n", 0),
+                (
+                    "rg -l needle",
+                    "docs/n.txt\nfile.rs\nsrc/a.rs\nsrc/b.py\n",
+                    0,
+                ),
+                (
+                    "rg -c needle",
+                    "docs/n.txt:1\nfile.rs:1\nsrc/a.rs:1\nsrc/b.py:1\n",
+                    0,
+                ),
                 ("rg -l NEEDLE", "", 1),
                 ("rg -w -c needl", "", 1),
-                ("rg -i -l NEEDLE", "file.rs\n", 0),
+                (
+                    "rg -i -l NEEDLE",
+                    "docs/n.txt\nfile.rs\nsrc/a.rs\nsrc/b.py\n",
+                    0,
+                ),
                 ("rg -l -F 'needle()'", "file.rs\n", 0),
-                ("rg -l -g='*.rs' needle", "file.rs\n", 0),
-                ("rg -l -e=needle", "file.rs\n", 0),
+                ("rg -l -g='*.rs' needle", "file.rs\nsrc/a.rs\n", 0),
+                (
+                    "rg -l -e=needle",
+                    "docs/n.txt\nfile.rs\nsrc/a.rs\nsrc/b.py\n",
+                    0,
+                ),
+                ("rg -l -t rust needle src/b.py", "src/b.py\n", 0),
+                ("rg -l -g '!src/' needle src", "src/a.rs\nsrc/b.py\n", 0),
+                ("rg -c -g '*.md' needle src/a.rs docs", "src/a.rs:1\n", 0),
             ] {
                 let rewritten = f.rewrite(agent, command);
                 let out = f.search(&rewritten, indexed);
@@ -297,7 +321,7 @@ fn rewritten_queries_keep_exact_hits_and_misses_on_both_backends() {
         }
     }
     let events = fs::read_to_string(f.0.join("stats/events.jsonl")).unwrap();
-    assert_eq!(events.lines().count(), 36);
+    assert_eq!(events.lines().count(), 48);
     for event in events.lines() {
         let v: Value = serde_json::from_str(event).unwrap();
         assert_eq!(v["original"][0], "rg");
@@ -548,6 +572,21 @@ fn rewritten_greps_find_the_lines_grep_finds() {
             lines(&grep.stdout),
             "{command} → {rewritten}"
         );
+    }
+    // grep applies its globs to a named file or directory, on both backends
+    let build = f.command(BIN).args(["index", "--quiet"]).output().unwrap();
+    assert!(build.status.success(), "{build:?}");
+    for command in [
+        "grep -rl --include='*.rs' foo py/b.py",
+        "grep -rl --exclude='*.py' foo py/b.py",
+        "grep -rl --exclude-dir=py foo py",
+    ] {
+        let rewritten = f.rewrite("claude", command);
+        for indexed in [false, true] {
+            let out = f.search(&rewritten, indexed);
+            assert_eq!(out.status.code(), Some(1), "{command}: {out:?}");
+            assert_eq!(out.stdout, b"", "{command}");
+        }
     }
 }
 

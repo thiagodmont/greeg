@@ -229,6 +229,47 @@ fn an_indexed_answer_matches_a_scanned_one() {
     }
 }
 
+/// ripgrep never filters a path named on the command line, only what is
+/// below it: an indexed answer must agree with a scan on that.
+#[test]
+fn filters_do_not_apply_to_a_named_path_on_either_backend() {
+    let f = empty_fixture();
+    w(&f.root.join("src/a.rs"), "needle here\n");
+    w(&f.root.join("src/b.py"), "needle there\n");
+    w(&f.root.join("Cargo.toml"), "needle = 1\n");
+    f.indexed();
+    let both = |args: &[&str]| {
+        let mut indexed = args.to_vec();
+        indexed.push("--no-ladder");
+        let mut scanned = indexed.clone();
+        scanned.push("--no-index");
+        let (i, s) = (f.run(&indexed), f.run(&scanned));
+        assert_eq!(i.stdout, s.stdout, "{args:?}");
+        assert_eq!(i.status.code(), s.status.code(), "{args:?}");
+        (
+            String::from_utf8_lossy(&i.stdout).into_owned(),
+            i.status.code(),
+        )
+    };
+    let (out, code) = both(&[
+        "--budget",
+        "0",
+        "-g",
+        "*.rs",
+        "-e",
+        "needle",
+        "Cargo.toml",
+        "src",
+    ]);
+    assert!(out.contains("Cargo.toml:1:needle = 1"), "{out}");
+    assert!(out.contains("src/a.rs:1:needle here"), "{out}");
+    assert_eq!(code, Some(0));
+    let (out, code) = both(&["-l", "-t", "py", "-e", "needle", "src/a.rs"]);
+    assert_eq!((out.as_str(), code), ("src/a.rs\n", Some(0)));
+    let (out, code) = both(&["-l", "-g", "!src/", "-e", "needle", "src"]);
+    assert_eq!((out.as_str(), code), ("src/a.rs\nsrc/b.py\n", Some(0)));
+}
+
 /// The same property across an edit: the freshness check must fold the
 /// changed file in, whether or not the index was built before it.
 #[test]

@@ -101,6 +101,10 @@ pub struct Options {
     /// this many of the best per pool ([`RANKED_LINES`]); 0 keeps the first
     /// [`MAX_HITS_PER_FILE`].
     pub keep_lines: usize,
+    /// The request is a rewritten `grep -r`: globs apply to named paths, as
+    /// grep's `--include`/`--exclude`/`--exclude-dir` do. Otherwise filters
+    /// never apply to a named path, as in ripgrep.
+    pub from_grep: bool,
 }
 
 impl Default for Options {
@@ -143,6 +147,7 @@ impl Default for Options {
             precise: false,
             sort_path: false,
             keep_lines: 0,
+            from_grep: false,
         }
     }
 }
@@ -713,12 +718,69 @@ fn walker(o: &Options, threads: usize, bounds: &ScanBounds) -> Result<ignore::Wa
     Ok(walk_builder(o, threads, bounds)?.build_parallel())
 }
 
+/// The directory-only exclusions among the globs (`!name/`, what
+/// `--exclude-dir` becomes): the only globs grep applies to a named directory.
+pub(crate) fn dir_excludes(o: &Options) -> Result<Option<ignore::overrides::Override>> {
+    let dirs: Vec<&String> = o
+        .globs
+        .iter()
+        .filter(|g| g.starts_with('!') && g.ends_with('/'))
+        .collect();
+    if dirs.is_empty() {
+        return Ok(None);
+    }
+    let mut ob = ignore::overrides::OverrideBuilder::new(&o.root);
+    for g in dirs {
+        ob.add(g).with_context(|| format!("bad glob {g:?}"))?;
+    }
+    Ok(Some(ob.build()?))
+}
+
+/// Whether grep's globs exclude a walk root: a named file against every
+/// glob, a named directory only against a directory-only glob.
+fn operand_excluded(
+    o: &Options,
+    ov: &ignore::overrides::Override,
+    dov: Option<&ignore::overrides::Override>,
+    root: &Path,
+) -> bool {
+    let rel = greeg_index::rel::of(&o.root, root);
+    let path = greeg_index::rel::as_path(&rel);
+    if root.is_dir() {
+        dov.is_some_and(|d| d.matched(path, true).is_ignore())
+    } else {
+        ov.matched(path, false).is_ignore()
+    }
+}
+
 pub(crate) fn walk_builder(
     o: &Options,
     threads: usize,
     bounds: &ScanBounds,
 ) -> Result<ignore::WalkBuilder> {
-    let roots = walk_roots(o);
+    let overrides = if o.globs.is_empty() {
+        None
+    } else {
+        let mut ob = ignore::overrides::OverrideBuilder::new(&o.root);
+        for g in &o.globs {
+            ob.add(g).with_context(|| format!("bad glob {g:?}"))?;
+        }
+        Some(ob.build()?)
+    };
+    let mut roots = walk_roots(o);
+    let mut nothing = false;
+    if o.from_grep
+        && let Some(ov) = &overrides
+    {
+        // grep applies its globs to the operands too; the walker never does
+        let dov = dir_excludes(o)?;
+        roots.retain(|r| !operand_excluded(o, ov, dov.as_ref(), r));
+        if roots.is_empty() {
+            // the walk yields only the root directory, which is no file
+            nothing = true;
+            roots = vec![o.root.clone()];
+        }
+    }
     let mut wb = ignore::WalkBuilder::new(&roots[0]);
     for r in &roots[1..] {
         wb.add(r);
@@ -730,6 +792,9 @@ pub(crate) fn walk_builder(
         .ignore(!o.no_ignore)
         .parents(!o.no_ignore)
         .threads(threads);
+    if nothing {
+        wb.max_depth(Some(0));
+    }
     // greeg's own directories are never searched
     let owned = greeg_index::owned_ids(o.index_dir.as_deref());
     let skip_git = bounds.skip_git;
@@ -739,12 +804,8 @@ pub(crate) fn walk_builder(
     if !o.types.is_empty() || !o.types_not.is_empty() {
         wb.types(build_types(o)?);
     }
-    if !o.globs.is_empty() {
-        let mut ob = ignore::overrides::OverrideBuilder::new(&o.root);
-        for g in &o.globs {
-            ob.add(g).with_context(|| format!("bad glob {g:?}"))?;
-        }
-        wb.overrides(ob.build()?);
+    if let Some(ov) = overrides {
+        wb.overrides(ov);
     }
     Ok(wb)
 }
