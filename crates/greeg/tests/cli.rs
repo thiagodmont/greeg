@@ -5355,10 +5355,73 @@ fn an_unwritable_generation_directory_is_the_one_reported() {
     );
 }
 
-/// A refresh that cannot publish into the generation directory is recorded,
-/// and the next search starts no other.
+/// The next delta's path holds a non-empty directory, so a refresh cannot
+/// publish it while both directories stay writable.
+fn block_the_next_delta(layout: &Path) {
+    let m = greeg_index::read_manifest(layout).unwrap();
+    let blocked = layout.join(m.delta(m.deltas + 1));
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("x"), "x").unwrap();
+}
+
+/// Run searches until the failed refresh is recorded; the record's JSON.
+fn wait_for_refresh_record(layout: &Path) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(b) = fs::read(layout.join("REFRESH_FAILED")) {
+            return serde_json::from_slice(&b).unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "no failure recorded");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A refresh that cannot publish its delta is recorded in `REFRESH_FAILED`,
+/// told once on stderr, and the next search starts no other.
 #[test]
 fn a_failed_refresh_is_recorded_and_not_respawned_per_search() {
+    let (f, layout) = indexed_with_an_edit();
+    block_the_next_delta(&layout);
+    let first = f.run(&["ro_token"]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    wait_for_refresh_record(&layout);
+    assert!(!layout.join("BUILD_FAILED").exists());
+    let second = f.run(&["ro_token"]);
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(err.contains("background index refresh failed"), "{err}");
+    let third = f.run(&["ro_token"]);
+    let err = String::from_utf8_lossy(&third.stderr);
+    assert!(!err.contains("background index refresh failed"), "{err}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let r = wait_for_refresh_record(&layout);
+    assert_eq!(r["attempts"], 1, "{r}");
+    assert_eq!(r["refresh"], true, "{r}");
+}
+
+/// `doctor` shows a failed refresh on its own `refresh` line.
+#[test]
+fn doctor_shows_a_failed_refresh() {
+    let (f, layout) = indexed_with_an_edit();
+    block_the_next_delta(&layout);
+    let first = f.run(&["ro_token"]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    wait_for_refresh_record(&layout);
+    let out = f.out(&["doctor"]);
+    assert!(out.contains("refresh   failed 1 time(s) in a row"), "{out}");
+    assert!(!out.contains("build     failed"), "{out}");
+    let root = fs::canonicalize(&f.root).unwrap();
+    greeg_index::failure::begin(&layout, &root).unwrap();
+    greeg_index::failure::fail(&layout, &root, "boom").unwrap();
+    let both = f.out(&["doctor"]);
+    assert!(both.contains("refresh   failed 1 time(s)"), "{both}");
+    assert!(both.contains("build     failed 1 time(s)"), "{both}");
+}
+
+/// A generation directory that cannot be written starts no refresh: none
+/// could publish, so none is spawned to fail and be recorded.
+#[test]
+fn an_unwritable_generation_directory_starts_no_refresh() {
     if is_root() {
         return;
     }
@@ -5371,23 +5434,14 @@ fn a_failed_refresh_is_recorded_and_not_respawned_per_search() {
         .collect();
     assert!(!gens.is_empty());
     let _mode = Mode::set(gens, 0o500);
-    let record = || -> Option<serde_json::Value> {
-        let b = fs::read(layout.join("BUILD_FAILED")).ok()?;
-        Some(serde_json::from_slice(&b).unwrap())
-    };
     let first = f.run(&["ro_token"]);
     assert_eq!(first.status.code(), Some(0), "{first:?}");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while record().is_none() {
-        assert!(std::time::Instant::now() < deadline, "no failure recorded");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let second = f.run(&["ro_token"]);
-    assert_eq!(second.status.code(), Some(0), "{second:?}");
     std::thread::sleep(std::time::Duration::from_millis(500));
-    let r = record().unwrap();
-    assert_eq!(r["attempts"], 1, "{r}");
-    assert_eq!(r["refresh"], true, "{r}");
+    assert!(!layout.join("REFRESH_FAILED").exists());
+    assert!(!greeg_index::lock::marker_held(
+        &layout,
+        greeg_index::lock::Work::Refresh
+    ));
 }
 
 /// `doctor` says whether the index directory can be written.

@@ -85,7 +85,7 @@ fn spawn_symbols(root: &Path, dir: &Path) {
 }
 
 /// Say once, on stderr, that the last background build failed: searches
-/// scan until one succeeds.
+/// scan until one succeeds. Refresh records are told by `note_failed_refresh`.
 fn note_failed_build(root: &Path, dir: &Path) {
     use greeg_index::{failure, lock};
     // while a build runs, the record is that build's
@@ -104,13 +104,6 @@ fn note_failed_build(root: &Path, dir: &Path) {
     } else {
         "the next now".into()
     };
-    if f.refresh {
-        eprintln!(
-            "greeg: the background index refresh failed ({}); changed files are answered from disk until one succeeds, {next}; `greeg doctor` has more",
-            f.error
-        );
-        return;
-    }
     eprintln!(
         "greeg: the background index build failed ({}); searches scan until one succeeds, {next}; `greeg doctor` has more",
         f.error
@@ -142,14 +135,14 @@ fn backing_off(root: &Path, dir: &Path) -> bool {
     // while a build runs, the record is that build's, not a failure
     !greeg_index::lock::marker_held(dir, greeg_index::lock::Work::Build)
         && greeg_index::failure::read(dir, root)
-            .is_some_and(|f| !f.refresh && f.backing_off(greeg_index::now_ms()))
+            .is_some_and(|f| f.backing_off(greeg_index::now_ms()))
 }
 
 /// The last refresh of `root` in `dir` failed to publish, and the next waits.
 /// A failed build does not hold refreshes back.
 fn refresh_backing_off(root: &Path, dir: &Path) -> bool {
-    greeg_index::failure::read(dir, root)
-        .is_some_and(|f| f.refresh && f.backing_off(greeg_index::now_ms()))
+    greeg_index::failure::read_refresh(dir, root)
+        .is_some_and(|f| f.backing_off(greeg_index::now_ms()))
 }
 
 /// Did `fresh::apply` fail because the directory refuses writes? Other
@@ -208,7 +201,30 @@ pub fn spawn_refresh(root: &Path, dir: &Path, stat_pass: bool) {
     } else {
         Queued::Refresh
     };
+    note_failed_refresh(root, dir);
     queue(root, dir, what);
+}
+
+/// Say once, on stderr, that the last background refresh failed: changed
+/// files are answered from disk until one succeeds.
+fn note_failed_refresh(root: &Path, dir: &Path) {
+    use greeg_index::failure;
+    let Some(f) = failure::read_refresh(dir, root) else {
+        return;
+    };
+    if !failure::claim_report(dir, &f) {
+        return;
+    }
+    let now = greeg_index::now_ms();
+    let next = if f.backing_off(now) {
+        format!("the next in {} s", (f.retry_at() - now).div_ceil(1000))
+    } else {
+        "the next now".into()
+    };
+    eprintln!(
+        "greeg: the background index refresh failed ({}); changed files are answered from disk until one succeeds, {next}; `greeg doctor` has more",
+        f.error
+    );
 }
 
 /// Start the queued build or refresh, if any (call once, after output is flushed).
@@ -264,9 +280,13 @@ fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     if !refresh && backing_off(root, dir) {
         return;
     }
-    // a refresh that cannot publish waits, and none starts in a directory
-    // that cannot be written (no record could be kept there either)
-    if refresh && (refresh_backing_off(root, dir) || greeg_index::writable(dir).is_err()) {
+    // a refresh that cannot publish waits, and none starts when the
+    // directory or the generation its delta goes to cannot be written (no
+    // record could be kept there either)
+    if refresh
+        && (refresh_backing_off(root, dir)
+            || refusing_dir(dir, read_manifest(dir).map_or(0, |m| m.epoch)).is_some())
+    {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -327,14 +347,28 @@ fn refresh_inner(root: &Path, dir: &Path, threads: usize, stat_pass: bool) -> Re
         spawn_build_now(root, dir, Queued::Build);
         return Ok(());
     }
-    match fresh::apply(&idx, root, &ch).context("apply delta") {
-        Ok(_) => {
-            greeg_index::failure::clear_refresh(dir, root);
+    // `apply` counts added and modified files only: a deletion publishes too
+    let applied = fresh::apply(&idx, root, &ch).map(|n| n + ch.deleted.len());
+    finish_refresh(root, dir, idx.manifest.snapshot(), applied)
+}
+
+/// Record what `fresh::apply` did for the refresh opened on `opened`. A
+/// delta that published (`n > 0`) ends the back-off; `Ok(0)` is a stale
+/// snapshot and proves nothing. A failure counts only while the manifest
+/// still names `opened`: another writer's publish is not this refresh's fault.
+fn finish_refresh(root: &Path, dir: &Path, opened: Snapshot, applied: Result<usize>) -> Result<()> {
+    match applied.context("apply delta") {
+        Ok(n) => {
+            if n > 0 {
+                greeg_index::failure::clear_refresh(dir, root);
+            }
             Ok(())
         }
         Err(e) => {
-            // best effort: the directory may be what cannot be written
-            let _ = greeg_index::failure::fail_refresh(dir, root, &format!("{e:#}"));
+            if read_manifest(dir).is_some_and(|m| m.snapshot() == opened) {
+                // best effort: the directory may be what cannot be written
+                let _ = greeg_index::failure::fail_refresh(dir, root, &format!("{e:#}"));
+            }
             Err(e)
         }
     }
@@ -840,6 +874,10 @@ fn open_fresh_with(
             }
             Err(e) => return Err(e.context("apply delta")),
         };
+        // `apply` counts added and modified files only: a deletion publishes too
+        if applied > 0 || !ch.deleted.is_empty() {
+            greeg_index::failure::clear_refresh(&dir, &o.root);
+        }
         idx = Index::open(&dir)?;
         // a build for another root may have published in between
         if !idx.built_for(&o.root) {
@@ -2336,6 +2374,89 @@ mod tests {
         refresh_now(&root, &dir, 1, false).unwrap();
         assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
         assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A built index of 60 files under `base`, for the refresh-record tests.
+    fn refresh_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use greeg_index::build::{BuildOpts, build};
+        let base = std::env::temp_dir().join(format!("greeg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        for i in 0..60 {
+            fs::write(
+                root.join(format!("src/f{i}.rs")),
+                format!("pub fn filler_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        build(
+            &root,
+            &dir,
+            &BuildOpts {
+                reader_threads: 1,
+                quiet: true,
+                phase1_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        (base, root, dir)
+    }
+
+    #[test]
+    fn a_refresh_that_publishes_clears_its_record_and_one_that_finds_nothing_does_not() {
+        let (base, root, dir) = refresh_fixture("refresh-clears");
+        greeg_index::failure::fail_refresh(&dir, &root, "denied").unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
+        assert!(greeg_index::failure::read_refresh(&dir, &root).is_some());
+        let before = read_manifest(&dir).unwrap().deltas;
+        fs::write(root.join("src/f0.rs"), "pub fn filler_changed() {}\n").unwrap();
+        refresh_now(&root, &dir, 1, false).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, before + 1);
+        assert!(greeg_index::failure::read_refresh(&dir, &root).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_apply_on_a_superseded_snapshot_records_nothing() {
+        let (base, root, dir) = refresh_fixture("refresh-superseded");
+        let m = read_manifest(&dir).unwrap();
+        let stale = Snapshot {
+            deltas: m.deltas + 7,
+            ..m.snapshot()
+        };
+        let r = finish_refresh(&root, &dir, stale, Err(anyhow::anyhow!("boom")));
+        assert!(r.is_err());
+        assert!(greeg_index::failure::read_refresh(&dir, &root).is_none());
+        let r = finish_refresh(&root, &dir, m.snapshot(), Err(anyhow::anyhow!("boom")));
+        assert!(r.is_err());
+        assert!(greeg_index::failure::read_refresh(&dir, &root).is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_inline_apply_clears_the_refresh_record_and_leaves_the_build_record() {
+        let (base, root, dir) = refresh_fixture("inline-clears");
+        greeg_index::failure::fail_refresh(&dir, &root, "denied").unwrap();
+        greeg_index::failure::begin(&dir, &root).unwrap();
+        fs::write(root.join("src/f0.rs"), "pub fn filler_changed() {}\n").unwrap();
+        let o = Options {
+            root: root.clone(),
+            index_dir: Some(greeg_index::repo_of(&dir).to_path_buf()),
+            fresh: Fresh::Stat,
+            ..Default::default()
+        };
+        open_fresh_with(&o, 1, false, &mut || {})
+            .unwrap()
+            .expect("index usable");
+        assert_eq!(read_manifest(&dir).unwrap().deltas, 1);
+        assert!(greeg_index::failure::read_refresh(&dir, &root).is_none());
+        assert!(greeg_index::failure::read(&dir, &root).is_some());
         let _ = fs::remove_dir_all(&base);
     }
 

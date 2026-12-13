@@ -434,14 +434,15 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Can `dir` be written? Asks `access(2)` with `W_OK` and writes nothing, so
-/// the error is the OS's (`EACCES`, `EROFS`, `ENOENT`).
+/// Can files be created in `dir`? Asks `access(2)` with `W_OK | X_OK` (a
+/// directory needs search permission too) and writes nothing, so the error is
+/// the OS's (`EACCES`, `EROFS`, `ENOENT`).
 pub fn writable(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // SAFETY: `c` is a NUL-terminated path that outlives the call.
-    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -480,9 +481,15 @@ mod tests {
         assert!(writable(&d).is_ok());
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
         let e = writable(&d).unwrap_err();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let unsearchable = writable(&d);
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            unsearchable.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

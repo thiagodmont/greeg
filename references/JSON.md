@@ -58,7 +58,7 @@ answers writes nothing to stdout and exits 2. The exception is `map` or `find` w
 index it needs is rebuilt, or cannot be built for now (`"reason":"build-failed"`,
 while a failed build backs off), or cannot be checked (`"reason":"unreadable"`,
 when part of the tree cannot be read), or cannot be published to (`"reason":"read-only"`,
-when the index directory cannot be written; `greeg doctor` shows it): its footer then holds only
+when the index directory or its current generation directory cannot be written; `greeg doctor` shows it): its footer then holds only
 `"outcome":{"exit":2,"rebuilding":{"reason":…,"estimate_ms":…}}`.
 
 **Compatibility.** A new record type or field keeps the schema number;

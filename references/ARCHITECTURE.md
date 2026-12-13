@@ -778,12 +778,16 @@ answering from a scan`. DIR is whichever directory `access(2)` refuses: the
 index directory, else its current generation directory (`g-<epoch>`), where
 deltas are written. `map` and `find` exit 2 with `"reason":"read-only"`, and
 `map` does not wait for a rebuild that was never started. A detached refresh
-that cannot publish writes `BUILD_FAILED` with `"refresh": true` (an optional
-field, absent in older records) and backs off like a build, but only refreshes
-wait for it: a failed build does not hold refreshes back, and a refresh failure
-does not hold builds back. A later successful refresh removes it. When the
-whole directory is read-only no record can be written, so no refresh is
-spawned at all (`access(2)` with `W_OK`). `doctor` prints whether the index
+that cannot publish writes `REFRESH_FAILED` (the `BuildFailure` shape, with
+`"refresh": true`), a file of its own beside `BUILD_FAILED`, so a refresh never
+removes or replaces a build's record. It backs off like a build, but only
+refreshes wait for it: a failed build does not hold refreshes back, and a
+refresh failure does not hold builds back. A refresh that publishes a delta
+removes it, and so does a successful build. A refresh is spawned only when
+`access(2)` with `W_OK | X_OK` accepts both the index directory and the
+current generation directory (`g-<epoch>`): no record could be written where
+the directory refuses, so no back-off could be kept. The first search after a
+failure says so once on stderr. `doctor` prints whether the index
 directory and its current generation directory can be written, and names the
 one that cannot.
 
@@ -1134,6 +1138,12 @@ recovered, one that read stdin, and one that started its output, which
 reports it as incomplete rather than print its rows twice. A format-version
 mismatch rebuilds. There's no
 migration code, by design.
+
+A detached refresh that cannot publish its delta is recorded in
+`REFRESH_FAILED`, apart from a failed build's `BUILD_FAILED`, and no refresh
+is spawned while that record backs off, or when the index directory or its
+current generation directory fails the `W_OK | X_OK` probe. The searches in
+between answer the changed files from disk.
 
 ## Design decisions
 

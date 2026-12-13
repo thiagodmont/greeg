@@ -211,6 +211,25 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
+    if let Some(f) = greeg_index::failure::read_refresh(&dir, &root) {
+        let now = greeg_index::now_ms();
+        let next = if f.backing_off(now) {
+            format!("in {} s", (f.retry_at() - now).div_ceil(1000))
+        } else {
+            "on the next query".into()
+        };
+        writeln!(
+            w,
+            "refresh   failed {} time(s) in a row, last {}: {}; background refreshes resume {next}",
+            f.attempts,
+            ago(f.at_unix_ms),
+            f.error
+        )?;
+        advice.push(
+            "the background refresh cannot publish changes: fix the cause (often a directory that cannot be written), then run `greeg index`"
+                .into(),
+        );
+    }
     match greeg_index::failure::read(&dir, &root) {
         // while a build runs, the record is that build's
         Some(f) if building && f.attempts > 1 => writeln!(
@@ -218,25 +237,6 @@ pub fn run(c: &Common) -> Result<()> {
             "build     running, after {} failed in a row",
             f.attempts - 1
         )?,
-        Some(f) if !building && f.refresh => {
-            let now = greeg_index::now_ms();
-            let next = if f.backing_off(now) {
-                format!("in {} s", (f.retry_at() - now).div_ceil(1000))
-            } else {
-                "on the next query".into()
-            };
-            writeln!(
-                w,
-                "refresh   failed {} time(s) in a row, last {}: {}; background refreshes resume {next}",
-                f.attempts,
-                ago(f.at_unix_ms),
-                f.error
-            )?;
-            advice.push(
-                "the background refresh cannot publish changes: fix the cause (often a directory that cannot be written), then run `greeg index`"
-                    .into(),
-            );
-        }
         Some(f) if !building => {
             let now = greeg_index::now_ms();
             let next = if f.backing_off(now) {

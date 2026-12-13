@@ -2,7 +2,9 @@
 //! back off instead of starting the same build again on every call, and
 //! `doctor` shows why. A build writes it when it starts, so one that is
 //! killed counts too, and removes it when it succeeds. While the build
-//! marker is held, the record describes the build still running.
+//! marker is held, the record describes the build still running. Refresh
+//! failures have a file of their own (`REFRESH_FAILED`), so a refresh never
+//! removes or replaces a build's record.
 
 use crate::{create_private, format, now_ms, persist};
 use serde::{Deserialize, Serialize};
@@ -10,9 +12,11 @@ use std::io::Write;
 use std::path::Path;
 
 const NAME: &str = "BUILD_FAILED";
+const REFRESH_NAME: &str = "REFRESH_FAILED";
 /// A query told the user about the record whose [`BuildFailure::key`]
 /// follows: one file per record, made with `create_new`, so one query does.
 const REPORTED: &str = "BUILD_FAILED.reported.";
+const REFRESH_REPORTED: &str = "REFRESH_FAILED.reported.";
 /// What a build that has not finished says.
 pub const UNFINISHED: &str = "the build did not finish";
 /// The wait after the first failure, doubled after each one up to [`MAX_MS`].
@@ -66,7 +70,16 @@ fn root_name(root: &Path) -> String {
 
 /// The record in `dir` for builds of `root`, if one failed last.
 pub fn read(dir: &Path, root: &Path) -> Option<BuildFailure> {
-    let f: BuildFailure = serde_json::from_slice(&std::fs::read(dir.join(NAME)).ok()?).ok()?;
+    read_file(dir, root, NAME).filter(|f| !f.refresh)
+}
+
+/// The record in `dir` for refreshes of `root`, if one failed last.
+pub fn read_refresh(dir: &Path, root: &Path) -> Option<BuildFailure> {
+    read_file(dir, root, REFRESH_NAME)
+}
+
+fn read_file(dir: &Path, root: &Path, name: &str) -> Option<BuildFailure> {
+    let f: BuildFailure = serde_json::from_slice(&std::fs::read(dir.join(name)).ok()?).ok()?;
     (f.root == root_name(root)).then_some(f)
 }
 
@@ -74,51 +87,42 @@ pub fn read(dir: &Path, root: &Path) -> Option<BuildFailure> {
 /// otherwise. An error means `dir` cannot be written, so the build cannot
 /// publish either. Nothing is written under `--no-persist`.
 pub fn begin(dir: &Path, root: &Path) -> anyhow::Result<()> {
-    // refresh failures are not builds in a row: count from the builds only
-    let attempts = read(dir, root)
-        .filter(|f| !f.refresh)
-        .map_or(0, |f| f.attempts)
-        .saturating_add(1);
+    let attempts = read(dir, root).map_or(0, |f| f.attempts).saturating_add(1);
     write(dir, root, UNFINISHED, attempts, false)
 }
 
 /// The build `begin` recorded failed with `error`.
 pub fn fail(dir: &Path, root: &Path, error: &str) -> anyhow::Result<()> {
-    let attempts = read(dir, root)
-        .filter(|f| !f.refresh)
-        .map_or(1, |f| f.attempts);
+    let attempts = read(dir, root).map_or(1, |f| f.attempts);
     write(dir, root, error, attempts, false)
 }
 
 /// A refresh of `root` in `dir` could not publish its delta: refreshes back
-/// off like builds do, builds are not held back. A build failure that is
-/// still backing off keeps the record: replacing it would end that build's
-/// back-off.
+/// off like builds do, builds are not held back. Only `REFRESH_FAILED` is
+/// written, so a build's record and its attempt count stay as they are.
 pub fn fail_refresh(dir: &Path, root: &Path, error: &str) -> anyhow::Result<()> {
-    let last = read(dir, root);
-    if last
-        .as_ref()
-        .is_some_and(|f| !f.refresh && f.backing_off(now_ms()))
-    {
-        return Ok(());
-    }
-    let attempts = last
-        .filter(|f| f.refresh)
-        .map_or(1, |f| f.attempts.saturating_add(1));
+    let attempts = read_refresh(dir, root).map_or(1, |f| f.attempts.saturating_add(1));
     write(dir, root, error, attempts, true)
 }
 
-/// Remove the record when it is a refresh failure: a refresh published.
+/// Remove the refresh record of `root`: a refresh published. Another root's
+/// record in the same directory stays.
 pub fn clear_refresh(dir: &Path, root: &Path) {
-    if read(dir, root).is_some_and(|f| f.refresh) {
-        clear(dir);
+    if read_refresh(dir, root).is_some() {
+        remove_refresh(dir);
     }
 }
 
-/// Remove the record: a build in `dir` succeeded.
+fn remove_refresh(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(REFRESH_NAME));
+    remove_claims(dir, REFRESH_REPORTED, None);
+}
+
+/// Remove both records: a build in `dir` succeeded.
 pub fn clear(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(NAME));
-    remove_claims(dir, None);
+    remove_claims(dir, REPORTED, None);
+    remove_refresh(dir);
 }
 
 /// Claim the telling of `f`: true for the one query that should say so. A
@@ -129,29 +133,34 @@ pub fn claim_report(dir: &Path, f: &BuildFailure) -> bool {
     if !persist::allowed() {
         return false;
     }
-    let name = format!("{REPORTED}{}", f.key());
+    let prefix = if f.refresh {
+        REFRESH_REPORTED
+    } else {
+        REPORTED
+    };
+    let name = format!("{prefix}{}", f.key());
     match crate::private_file()
         .write(true)
         .create_new(true)
         .open(dir.join(&name))
     {
         Ok(_) => {
-            remove_claims(dir, Some(&name));
+            remove_claims(dir, prefix, Some(&name));
             true
         }
         Err(e) => e.kind() != std::io::ErrorKind::AlreadyExists,
     }
 }
 
-/// Remove the claims of records other than `keep`.
-fn remove_claims(dir: &Path, keep: Option<&str>) {
+/// Remove the claims that start with `prefix`, other than `keep`.
+fn remove_claims(dir: &Path, prefix: &str, keep: Option<&str>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(REPORTED) && Some(&*name) != keep {
+        if name.starts_with(prefix) && Some(&*name) != keep {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -174,7 +183,8 @@ fn write(dir: &Path, root: &Path, error: &str, attempts: u32, refresh: bool) -> 
         root: root_name(root),
         refresh,
     };
-    write_file(dir, NAME, &serde_json::to_vec(&f)?)
+    let name = if refresh { REFRESH_NAME } else { NAME };
+    write_file(dir, name, &serde_json::to_vec(&f)?)
 }
 
 fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -208,13 +218,17 @@ mod tests {
         assert!(!f(1).backing_off(999_999), "from the future");
     }
 
-    #[test]
-    fn a_refresh_failure_is_marked_and_a_build_failure_is_not() {
-        let d = std::env::temp_dir().join(format!("greeg-failure-refresh-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+    fn scratch(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("greeg-failure-{tag}-{}", std::process::id()));
         let root = d.join("a");
         std::fs::create_dir_all(&root).unwrap();
         clear(&d);
+        (d, root)
+    }
+
+    #[test]
+    fn a_refresh_failure_is_marked_and_a_build_failure_is_not() {
+        let (d, root) = scratch("refresh");
         begin(&d, &root).unwrap();
         fail(&d, &root, "boom").unwrap();
         assert!(!read(&d, &root).unwrap().refresh);
@@ -222,31 +236,82 @@ mod tests {
         assert!(read(&d, &root).is_some(), "a build failure stays");
         clear(&d);
         fail_refresh(&d, &root, "denied").unwrap();
-        assert!(read(&d, &root).unwrap().refresh);
-        fail_refresh(&d, &root, "denied").unwrap();
-        assert_eq!(read(&d, &root).unwrap().attempts, 2);
-        clear_refresh(&d, &root);
         assert!(read(&d, &root).is_none());
+        assert!(read_refresh(&d, &root).unwrap().refresh);
+        fail_refresh(&d, &root, "denied").unwrap();
+        assert_eq!(read_refresh(&d, &root).unwrap().attempts, 2);
+        clear_refresh(&d, &root);
+        assert!(read_refresh(&d, &root).is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_failed_refresh_leaves_a_backing_off_build_failure_and_a_build_ignores_refresh_counts() {
-        let d = std::env::temp_dir().join(format!("greeg-failure-keep-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let root = d.join("a");
-        std::fs::create_dir_all(&root).unwrap();
-        clear(&d);
+    fn a_refresh_never_removes_or_replaces_a_builds_record() {
+        let (d, root) = scratch("interleave");
+        fail_refresh(&d, &root, "denied").unwrap();
+        begin(&d, &root).unwrap();
+        clear_refresh(&d, &root);
+        assert_eq!(read(&d, &root).unwrap().error, UNFINISHED);
+        assert!(read_refresh(&d, &root).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refresh_and_build_attempts_are_counted_apart() {
+        let (d, root) = scratch("counts");
+        begin(&d, &root).unwrap();
+        fail(&d, &root, "boom").unwrap();
         begin(&d, &root).unwrap();
         fail(&d, &root, "boom").unwrap();
         fail_refresh(&d, &root, "denied").unwrap();
-        let f = read(&d, &root).unwrap();
-        assert!(!f.refresh && f.error == "boom", "the build record stays");
-        clear(&d);
-        fail_refresh(&d, &root, "denied").unwrap();
         fail_refresh(&d, &root, "denied").unwrap();
         begin(&d, &root).unwrap();
-        assert_eq!(read(&d, &root).unwrap().attempts, 1);
+        assert_eq!(read(&d, &root).unwrap().attempts, 3);
+        let r = read_refresh(&d, &root).unwrap();
+        assert_eq!(r.attempts, 2);
+        assert!(r.refresh);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_build_record_and_a_refresh_record_are_claimed_apart() {
+        let (d, root) = scratch("claims");
+        let build = BuildFailure {
+            at_unix_ms: 5,
+            attempts: 1,
+            root: root_name(&root),
+            ..Default::default()
+        };
+        let refresh = BuildFailure {
+            refresh: true,
+            ..build.clone()
+        };
+        assert!(claim_report(&d, &build));
+        assert!(claim_report(&d, &refresh));
+        assert!(!claim_report(&d, &build), "the refresh claim left it");
+        assert!(!claim_report(&d, &refresh));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_build_success_clears_both_records_and_a_refresh_only_its_own() {
+        let (d, root) = scratch("clear-both");
+        begin(&d, &root).unwrap();
+        fail_refresh(&d, &root, "denied").unwrap();
+        claim_report(&d, &read(&d, &root).unwrap());
+        claim_report(&d, &read_refresh(&d, &root).unwrap());
+        clear_refresh(&d, &root);
+        assert!(read(&d, &root).is_some(), "the build record stays");
+        fail_refresh(&d, &root, "denied").unwrap();
+        clear(&d);
+        assert!(read(&d, &root).is_none());
+        assert!(read_refresh(&d, &root).is_none());
+        assert!(
+            !std::fs::read_dir(&d)
+                .unwrap()
+                .flatten()
+                .any(|e| { e.file_name().to_string_lossy().contains(".reported.") })
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
