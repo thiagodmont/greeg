@@ -448,6 +448,54 @@ fn stat_mode_add_delete_rename() {
     assert!(check(&idx, &t.root).is_empty());
 }
 
+#[test]
+fn a_path_that_changes_type_is_indexed_again() {
+    let t = empty_tmp();
+    fs::create_dir_all(t.root.join("x")).unwrap();
+    fs::create_dir_all(t.root.join("y/mod")).unwrap();
+    fs::create_dir_all(t.root.join(".git")).unwrap();
+    fs::write(t.root.join("x/conf"), "conf_one\n").unwrap();
+    fs::write(t.root.join("y/mod/inner.txt"), "inner_one\n").unwrap();
+    settle(&t.root);
+    build(&t.root, &t.dir, &opts()).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    assert_eq!(live_paths(&idx), ["x/conf", "y/mod/inner.txt"]);
+
+    // a file becomes a directory, a directory becomes a file
+    fs::remove_file(t.root.join("x/conf")).unwrap();
+    fs::create_dir(t.root.join("x/conf")).unwrap();
+    fs::write(t.root.join("x/conf/inner.txt"), "inner_two\n").unwrap();
+    fs::remove_dir_all(t.root.join("y/mod")).unwrap();
+    fs::write(t.root.join("y/mod"), "mod_two\n").unwrap();
+    settle(&t.root);
+    let ch = check(&idx, &t.root);
+    let mut deleted: Vec<&str> = ch
+        .deleted
+        .iter()
+        .map(|id| text(idx.path(*id).unwrap()))
+        .collect();
+    deleted.sort();
+    assert_eq!(deleted, ["x/conf", "y/mod/inner.txt"]);
+    let mut added: Vec<&str> = ch.added.iter().map(|w| text(&w.rel)).collect();
+    added.sort();
+    assert_eq!(added, ["x/conf/inner.txt", "y/mod"]);
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    assert_eq!(live_paths(&idx), ["x/conf/inner.txt", "y/mod"]);
+
+    // later edits to both are found
+    settle(&t.root);
+    fs::write(t.root.join("x/conf/inner.txt"), "inner_three\n").unwrap();
+    fs::write(t.root.join("y/mod"), "mod_three\n").unwrap();
+    let ch = check(&idx, &t.root);
+    let mut modified: Vec<&str> = ch.modified.iter().map(|(_, w)| text(&w.rel)).collect();
+    modified.sort();
+    assert_eq!(modified, ["x/conf/inner.txt", "y/mod"]);
+    fresh::apply(&idx, &t.root, &ch).unwrap();
+    let idx = Index::open(&t.dir).unwrap();
+    assert!(check(&idx, &t.root).is_empty());
+}
+
 /// A file import resolution reads by name, added, edited or deleted, moves
 /// edges of files that did not change: only a rebuild resolves them again.
 #[test]

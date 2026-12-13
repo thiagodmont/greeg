@@ -43,9 +43,9 @@ pub struct Changes {
     pub added_dirs: Vec<WalkedDir>,
     /// existing dirs whose mtime moved (recorded so the next check is quiet)
     pub touched_dirs: Vec<WalkedDir>,
-    /// Known directories whose stat found them gone or no longer a
-    /// directory, those below a gone one included. `apply` records each with
-    /// a zeroed stamp marked for a recheck, so a return lists it again.
+    /// Known directories this check found gone or no longer a directory.
+    /// `apply` records each with a zeroed stamp and a recheck mark, so one
+    /// that comes back is listed again with its subdirectories.
     pub gone_dirs: Vec<Vec<u8>>,
     /// The skipped children of every directory listed again (`skipped.rs`).
     pub skipped: Vec<(Vec<u8>, skipped::Children)>,
@@ -149,6 +149,18 @@ fn fsevents_cutoff() -> Duration {
         .map_or(FSEVENTS_CUTOFF, Duration::from_millis)
 }
 
+/// Under `Mode::Auto` on macOS, a stat pass answers in place of the event
+/// check once the last one is older than this: the event check does not see a
+/// write to a file that stays open until it is closed.
+pub const STAT_PASS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Is the stat pass recorded at `recorded` (unix ms) older than
+/// `STAT_PASS_INTERVAL` at `now`? Never recorded (0) and recorded in the
+/// future, left by a clock that stepped back, are both stale.
+pub fn stat_pass_stale(recorded: u64, now: u64) -> bool {
+    recorded == 0 || recorded > now || now - recorded > STAT_PASS_INTERVAL.as_millis() as u64
+}
+
 /// A check that found nothing rewrites `verified_unix_ms` at most this often.
 pub const VERIFY_WRITE_MS: u64 = 1000;
 
@@ -160,28 +172,33 @@ struct Known<'a> {
     dirs: HashMap<&'a [u8], (Stamp, bool)>,
 }
 
+/// Known child names of one directory, kept apart by type: a path that
+/// changes between file and directory is a new entry of the other type.
+#[derive(Default)]
+struct Kids<'a> {
+    files: HashSet<&'a [u8]>,
+    dirs: HashSet<&'a [u8]>,
+}
+
 impl<'a> Known<'a> {
-    /// Known child names (files and dirs) of each directory in `dirs`, in one
-    /// pass over the file table.
-    fn children_of<'d>(
-        &self,
-        dirs: &'d [(Vec<u8>, Stamp)],
-    ) -> HashMap<&'d [u8], HashSet<&'a [u8]>> {
-        let mut out: HashMap<&'d [u8], HashSet<&'a [u8]>> = dirs
+    /// Known file names and directory names of each directory in `dirs`, in
+    /// one pass over the file table.
+    fn children_of<'d>(&self, dirs: &'d [(Vec<u8>, Stamp)]) -> HashMap<&'d [u8], Kids<'a>> {
+        let mut out: HashMap<&'d [u8], Kids<'a>> = dirs
             .iter()
-            .map(|(d, _)| (d.as_slice(), HashSet::new()))
+            .map(|(d, _)| (d.as_slice(), Kids::default()))
             .collect();
         for (_, r, _) in &self.files {
-            if let Some(set) = out.get_mut(parent_of(r)) {
-                set.insert(rel::file_name(r));
+            if let Some(kids) = out.get_mut(parent_of(r)) {
+                kids.files.insert(rel::file_name(r));
             }
         }
         for d in self.dirs.keys() {
             let name = rel::file_name(d);
             if !name.is_empty()
-                && let Some(set) = out.get_mut(parent_of(d))
+                && let Some(kids) = out.get_mut(parent_of(d))
             {
-                set.insert(name);
+                kids.dirs.insert(name);
             }
         }
         out
@@ -500,13 +517,15 @@ fn check_stat_with(idx: &Index, root: &Path, lookup: Option<Lookup>, threads: us
     ch.unreliable |= ds.iter().any(Result::is_err);
     let no_ino = classify_all(&mut ch, idx.no_ino(), &k.files, st, k.files.len());
     let mut changed_dirs: Vec<(Vec<u8>, Stamp)> = Vec::new();
+    let mut gone_dirs: HashSet<&[u8]> = HashSet::new();
     for ((rel, old), s) in dirs.iter().zip(ds) {
         match s {
             Ok(Some(st)) if !st.same_dir(&old.0, no_ino) || old.1 => {
                 changed_dirs.push((rel.to_vec(), st))
             }
-            // already recorded as gone: nothing new to publish
-            Ok(None) if !(old.1 && old.0 == Stamp::default()) => ch.gone_dirs.push(rel.to_vec()),
+            Ok(None) => {
+                gone_dirs.insert(rel);
+            }
             _ => {}
         }
     }
@@ -516,9 +535,29 @@ fn check_stat_with(idx: &Index, root: &Path, lookup: Option<Lookup>, threads: us
         listable_again(root, tree, idx.unlisted_dirs(), &mut exhausted),
     );
     ch.unreliable |= exhausted;
-    relist_dirs(root, &k, &changed_dirs, &mut ch);
+    relist_dirs(root, &k, &changed_dirs, &gone_dirs, &mut ch);
+    record_gone(&k, &gone_dirs, &mut ch);
     ch.ms = t.elapsed().as_secs_f64() * 1e3;
     ch
+}
+
+/// Record the known directories in `gone`, and those below them, as gone.
+/// One already zeroed and marked for a recheck is not recorded again: it
+/// would be a change on every later check.
+fn record_gone(k: &Known, gone: &HashSet<&[u8]>, ch: &mut Changes) {
+    if gone.is_empty() {
+        return;
+    }
+    let mut rels: Vec<Vec<u8>> = k
+        .dirs
+        .iter()
+        .filter(|(p, (stamp, recheck))| {
+            (gone.contains(*p) || below(gone, p)) && !(*recheck && *stamp == Stamp::default())
+        })
+        .map(|(p, _)| p.to_vec())
+        .collect();
+    rels.sort_unstable();
+    ch.gone_dirs = rels;
 }
 
 /// A leaf lookup follows a symlink swapped in for a directory on the way:
@@ -617,7 +656,17 @@ fn add_dirs(changed_dirs: &mut Vec<(Vec<u8>, Stamp)>, again: Vec<(Vec<u8>, Stamp
 }
 
 /// Re-list changed directories to find additions (files and subdirectories).
-fn relist_dirs(root: &Path, k: &Known, changed_dirs: &[(Vec<u8>, Stamp)], ch: &mut Changes) {
+/// A listed directory is known when a directory record has its path; a listed
+/// file, when a file record has its path. A known directory in `gone_dirs`
+/// (directories this check found gone or no longer a directory) was replaced
+/// while the check ran, and makes the check unreliable.
+fn relist_dirs(
+    root: &Path,
+    k: &Known,
+    changed_dirs: &[(Vec<u8>, Stamp)],
+    gone_dirs: &HashSet<&[u8]>,
+    ch: &mut Changes,
+) {
     if changed_dirs.is_empty() {
         return;
     }
@@ -634,10 +683,20 @@ fn relist_dirs(root: &Path, k: &Known, changed_dirs: &[(Vec<u8>, Stamp)], ch: &m
         ch.unreliable |= lost;
         ch.skipped.push((dir.clone(), skipped));
         for (name, is_dir, stamp) in listed {
-            if known_kids.map(|s| s.contains(&name[..])).unwrap_or(false) {
+            let child_rel = rel::join(dir, &name);
+            let known = known_kids.is_some_and(|kids| {
+                if is_dir {
+                    kids.dirs.contains(&name[..])
+                } else {
+                    kids.files.contains(&name[..])
+                }
+            });
+            if known {
+                // the stat pass may have kept its old files live: walking it
+                // would add them a second time
+                ch.unreliable |= is_dir && gone_dirs.contains(child_rel.as_slice());
                 continue;
             }
-            let child_rel = rel::join(dir, &name);
             if is_dir {
                 walk_new_dir(root, &child_rel, dir_id, ch);
             } else {
@@ -731,7 +790,13 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     // ones the build could not list are tried; before `known`, which is the
     // cost of the whole index
     let unlisted = idx.unlisted_dirs();
-    if dirs.is_empty() && unlisted.is_empty() {
+    // a process that holds a file open writes to it without an event until it
+    // closes it: the files the deltas hold are stat'd on every check
+    let delta_files: Vec<(u32, &[u8], &FileRec)> = idx
+        .tracked_files()
+        .filter(|f| f.0 >= idx.base.n_files)
+        .collect();
+    if dirs.is_empty() && unlisted.is_empty() && delta_files.is_empty() {
         ch.ms = t.elapsed().as_secs_f64() * 1e3;
         return Some(ch);
     }
@@ -739,7 +804,21 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     let mut exhausted = false;
     let again = listable_again(root, Some(&tree), unlisted, &mut exhausted);
     ch.unreliable |= exhausted;
+    if dirs.is_empty() && again.is_empty() && delta_files.is_empty() {
+        ch.ms = t.elapsed().as_secs_f64() * 1e3;
+        return Some(ch);
+    }
     if dirs.is_empty() && again.is_empty() {
+        let st = stat_many(
+            Some(&tree),
+            Lookup::Refusing,
+            &delta_files,
+            |f| f.1,
+            tree::is_file,
+            threads,
+        );
+        let indexed = idx.base.n_files as usize + delta_files.len();
+        classify_all(&mut ch, idx.no_ino(), &delta_files, st, indexed);
         ch.ms = t.elapsed().as_secs_f64() * 1e3;
         return Some(ch);
     }
@@ -769,12 +848,16 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     // reports only the parent, so every known file below it is re-stat'd too
     let mut changed_dirs = Vec::new();
     let mut moved: HashSet<&[u8]> = HashSet::new();
+    let mut gone_dirs: HashSet<&[u8]> = HashSet::new();
     let mut on_way = tree::Dirs::default();
     for r in &rels {
         let Some((old, recheck)) = k.dirs.get(r.as_slice()) else {
             continue;
         };
         match tree.stat(r, &mut on_way) {
+            Ok(st) if !tree::is_dir(&st) => {
+                gone_dirs.insert(r.as_slice());
+            }
             Ok(st) => {
                 let st = Stamp::of_stat(&st);
                 // an event names the directory, but a racy listing's stamp may not show it
@@ -784,7 +867,9 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
                 }
             }
             Err(e) if !gone(&e) => ch.unreliable = true,
-            Err(_) => {}
+            Err(_) => {
+                gone_dirs.insert(r.as_slice());
+            }
         }
     }
     let under_moved = |rel: &[u8]| -> bool {
@@ -803,11 +888,43 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
         }
         false
     };
-    // stat files whose parent dir changed, or that live below a dir whose entries moved
+    // a directory swapped in by rename keeps its path: stat every known
+    // directory below one whose entries moved
+    let mut below_moved: Vec<(&[u8], (Stamp, bool))> = k
+        .dirs
+        .iter()
+        .filter(|(p, _)| !rels.contains(**p) && under_moved(p))
+        .map(|(p, m)| (*p, *m))
+        .collect();
+    below_moved.sort_unstable_by_key(|d| d.0);
+    let ds = stat_many(
+        Some(&tree),
+        Lookup::Refusing,
+        &below_moved,
+        |d| d.0,
+        tree::is_dir,
+        threads,
+    );
+    let mut moved_dirs = Vec::new();
+    for ((rel, old), s) in below_moved.iter().zip(ds) {
+        match s {
+            Ok(Some(st)) if !st.same_dir(&old.0, idx.no_ino()) || old.1 => {
+                moved_dirs.push((rel.to_vec(), st))
+            }
+            Ok(None) => {
+                gone_dirs.insert(rel);
+            }
+            Ok(_) => {}
+            Err(Unread) => ch.unreliable = true,
+        }
+    }
+    changed_dirs.extend(moved_dirs);
+    // stat files whose parent dir changed, or that live below a dir whose entries moved,
+    // and the files the deltas hold
     let files: Vec<(u32, &[u8], &FileRec)> = k
         .files
         .iter()
-        .filter(|f| rels.contains(parent_of(f.1)) || under_moved(f.1))
+        .filter(|f| rels.contains(parent_of(f.1)) || under_moved(f.1) || f.0 >= idx.base.n_files)
         .copied()
         .collect();
     let st = stat_many(
@@ -820,7 +937,8 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     );
     classify_all(&mut ch, idx.no_ino(), &files, st, k.files.len());
     add_dirs(&mut changed_dirs, again);
-    relist_dirs(root, &k, &changed_dirs, &mut ch);
+    relist_dirs(root, &k, &changed_dirs, &gone_dirs, &mut ch);
+    record_gone(&k, &gone_dirs, &mut ch);
     ch.ms = t.elapsed().as_secs_f64() * 1e3;
     Some(ch)
 }
@@ -846,7 +964,12 @@ fn event_rel<'a>(root: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
 /// another writer published, or the detached refresh of an answer-first
 /// query. FSEvents on large macOS trees, else the stat pass.
 pub fn explicit_mode(idx: &Index) -> Mode {
-    if cfg!(target_os = "macos") && idx.base.n_files >= 8000 {
+    // a stale stat pass runs now: it is the check that sees a file held open
+    // by a writer, and publishing it records the pass
+    if cfg!(target_os = "macos")
+        && idx.base.n_files >= 8000
+        && !stat_pass_stale(idx.manifest.stat_pass_unix_ms, now_ms())
+    {
         Mode::FsEvents
     } else {
         Mode::Stat
@@ -872,6 +995,49 @@ pub fn check(idx: &Index, root: &Path, mode: Mode, threads: usize) -> Option<Cha
         reresolve(idx, root, &mut ch);
     }
     Some(ch)
+}
+
+/// Stat each of `rels`, paths the caller names that the index holds live, and
+/// add to `ch.modified` those whose stamp differs from their record and that
+/// `ch` does not already list. A process that holds a file open changes it
+/// without an event, and a check that reads only events does not see it.
+pub fn stat_named(idx: &Index, root: &Path, rels: &[Vec<u8>], ch: &mut Changes) {
+    if rels.is_empty() {
+        return;
+    }
+    // one pass over the index, whatever the number of names
+    let wanted: HashSet<&[u8]> = rels.iter().map(|r| r.as_slice()).collect();
+    let held: HashMap<&[u8], (u32, &FileRec)> = idx
+        .live_files()
+        .filter(|(_, r, _)| wanted.contains(r))
+        .map(|(id, r, rec)| (r, (id, rec)))
+        .collect();
+    for rel in rels {
+        let Some(&(id, rec)) = held.get(rel.as_slice()) else {
+            continue;
+        };
+        if ch.modified.iter().any(|(m, _)| *m == id) || ch.deleted.contains(&id) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(root.join(as_path(rel))) else {
+            continue;
+        };
+        if !md.is_file() {
+            continue;
+        }
+        let st = Stamp::of(&md);
+        if !st.same(&rec.stamp(), idx.no_ino()) {
+            ch.note(rel);
+            ch.modified.push((
+                id,
+                WalkedFile {
+                    rel: rel.clone(),
+                    stamp: st,
+                    dir: rec.dir,
+                },
+            ));
+        }
+    }
 }
 
 /// Add to `ch.modified` the unchanged files whose imports resolve to another
@@ -1115,6 +1281,7 @@ fn check_tree(idx: &Index, root: &Path, mode: Mode, threads: usize) -> Option<Ch
             // stat pass is cheaper below a few thousand files (measured 0.8 ms at 849).
             if cfg!(target_os = "macos")
                 && idx.base.n_files >= 8000
+                && !stat_pass_stale(idx.manifest.stat_pass_unix_ms, now_ms())
                 && let Some(c) = check_fsevents(idx, root, threads)
             {
                 return Some(c);
@@ -1157,8 +1324,13 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     if ch.is_empty() {
         let now = now_ms();
         // nothing to publish: refresh the verification stamp, at most once per second
+        // a stat pass is recorded even then, once the recorded one is older
+        // than the throttle: `STAT_PASS_INTERVAL` is read from it
+        let stat_due = ch.method == "stat"
+            && !verified_within(idx.manifest.stat_pass_unix_ms, now, VERIFY_WRITE_MS);
         if !ch.no_ino
             && !cursor_moves
+            && !stat_due
             && verified_within(idx.manifest.verified_unix_ms, now, VERIFY_WRITE_MS)
         {
             return Ok(0);
@@ -1176,6 +1348,9 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
         }
         // never a stamp from the future, even if the clock stepped back
         m.verified_unix_ms = m.verified_unix_ms.max(ch.checked_ms).min(now);
+        if ch.method == "stat" {
+            m.stat_pass_unix_ms = ch.checked_ms.min(now);
+        }
         if fsid != 0 {
             m.fsevents_id = fsid;
             m.fsevents_uuid = uuid;
@@ -1208,6 +1383,10 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     }
     let mut dirs: Vec<WalkedDir> = ch.added_dirs.clone();
     dirs.extend(ch.touched_dirs.iter().cloned());
+    dirs.extend(ch.gone_dirs.iter().map(|rel| WalkedDir {
+        rel: rel.clone(),
+        stamp: Stamp::default(),
+    }));
     // extraction runs outside the lock; only the publish is serialized
     // the check listed the directories after it began
     let listed_ns = ch.checked_ms as i64 * 1_000_000;
@@ -1283,6 +1462,9 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
         m.stamp_mode = crate::STAMP_NO_INO.into();
     }
     m.verified_unix_ms = ch.checked_ms.min(now_ms());
+    if ch.method == "stat" {
+        m.stat_pass_unix_ms = ch.checked_ms.min(now_ms());
+    }
     if fsid != 0 {
         m.fsevents_id = fsid;
         m.fsevents_uuid = uuid;
@@ -1338,6 +1520,15 @@ pub fn rebuild_reason(idx: &Index, ch: &Changes) -> Option<RebuildReason> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_stat_pass_is_stale_when_never_run_old_or_from_the_future() {
+        let now = 10_000_000;
+        assert!(stat_pass_stale(0, now));
+        assert!(stat_pass_stale(now - 61_000, now));
+        assert!(stat_pass_stale(now + 5_000, now));
+        assert!(!stat_pass_stale(now - 1_000, now));
+    }
 
     #[test]
     fn an_event_path_is_relative_to_the_root_only_below_it() {
@@ -1614,6 +1805,106 @@ mod tests {
             assert_eq!(away, [b"pkg".to_vec(), b"pkg/deep".to_vec()], "{lookup:?}");
             assert!(!ch.is_empty(), "{lookup:?}");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A known directory gone at its stat and listed again was replaced
+    /// while the check ran: the check publishes nothing rather than walk it
+    /// as new beside its still-live files.
+    #[test]
+    fn a_directory_gone_then_listed_again_makes_the_check_unreliable() {
+        let (base, root, dir) = tree("gone-relisted");
+        fs::create_dir_all(root.join("d/sub")).unwrap();
+        fs::write(root.join("d/g.txt"), "g\n").unwrap();
+        fs::write(root.join("d/sub/f.txt"), "f\n").unwrap();
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            phase1_only: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let idx = Index::open(&dir).unwrap();
+        let k = known(&idx);
+        let changed_dirs = [(Vec::new(), Stamp::default())];
+        let below = |rel: &[u8]| rel.starts_with(b"d/");
+
+        let mut ch = Changes::default();
+        relist_dirs(
+            &root,
+            &k,
+            &changed_dirs,
+            &HashSet::from([&b"d"[..]]),
+            &mut ch,
+        );
+        assert!(ch.unreliable);
+        assert!(!ch.added.iter().any(|f| below(&f.rel)));
+        assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)));
+        assert_eq!(apply(&idx, &root, &ch).unwrap(), 0);
+        let after = Index::open(&dir).unwrap();
+        for rel in ["d/g.txt", "d/sub/f.txt"] {
+            let live = after
+                .live_files()
+                .filter(|(_, r, _)| *r == rel.as_bytes())
+                .count();
+            assert_eq!(live, 1, "{rel}");
+        }
+
+        let mut ch = Changes::default();
+        relist_dirs(&root, &k, &changed_dirs, &HashSet::new(), &mut ch);
+        assert!(!ch.unreliable);
+        assert!(!ch.added.iter().any(|f| below(&f.rel)));
+        assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory moved out of the tree is recorded as gone, so that one
+    /// moved back is listed again with its subdirectories.
+    #[test]
+    fn a_directory_moved_out_and_back_is_listed_again() {
+        let (base, root, dir) = tree("moved-out-back");
+        fs::create_dir_all(root.join("d/sub")).unwrap();
+        fs::write(root.join("d/y.txt"), "y\n").unwrap();
+        fs::write(root.join("d/sub/x.txt"), "x\n").unwrap();
+        // past the racy window, so no listing stays marked for a recheck
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            phase1_only: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let idx = Index::open(&dir).unwrap();
+        let out = base.join("out");
+        fs::rename(root.join("d"), &out).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ch = check_stat(&idx, &root, 1);
+        assert_eq!(ch.gone_dirs, [b"d".to_vec(), b"d/sub".to_vec()]);
+        assert!(!ch.is_empty());
+        apply(&idx, &root, &ch).unwrap();
+
+        let idx = Index::open(&dir).unwrap();
+        let mut seen = 0;
+        for (_, seg) in idx.segments() {
+            let fv = seg.files();
+            for d in fv.dirs() {
+                if matches!(fv.dir_path(d), b"d" | b"d/sub") && d.recheck() {
+                    assert_eq!(d.stamp(), Stamp::default());
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 2);
+        let ch = check_stat(&idx, &root, 1);
+        assert!(ch.is_empty(), "{ch:?}");
+
+        fs::rename(&out, root.join("d")).unwrap();
+        let ch = check_stat(&idx, &root, 1);
+        let mut added: Vec<_> = ch.added.iter().map(|w| w.rel.clone()).collect();
+        added.sort();
+        assert_eq!(added, [b"d/sub/x.txt".to_vec(), b"d/y.txt".to_vec()]);
+        assert!(!ch.unreliable);
         let _ = fs::remove_dir_all(&base);
     }
 

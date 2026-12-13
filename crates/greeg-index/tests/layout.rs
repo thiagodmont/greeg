@@ -164,6 +164,7 @@ fn layout_digest(t: &Tmp) -> String {
         "fsevents_id",
         "fsevents_uuid",
         "verified_unix_ms",
+        "stat_pass_unix_ms",
         "ignore_inputs",
         "resolver_inputs",
         // the version is part of it: a release changes it, not the layout

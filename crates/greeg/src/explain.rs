@@ -53,12 +53,18 @@ pub fn search(r: &ScanResult, rep: &Report) -> Value {
     json!({"type": "explain", "data": {
         "source": s.source,
         "index_skipped": (!s.index_skipped.is_empty()).then_some(&s.index_skipped),
-        "fresh": index.then(|| json!({
-            "method": s.fresh_method,
-            "ms": r3(s.fresh_ms),
-            "changed": s.fresh_changed,
-            "deferred": s.fresh_deferred,
-        })),
+        "fresh": index.then(|| {
+            let mut f = json!({
+                "method": s.fresh_method,
+                "ms": r3(s.fresh_ms),
+                "changed": s.fresh_changed,
+                "deferred": s.fresh_deferred,
+            });
+            if let Some(age) = s.fresh_stat_pass_age_s {
+                f["stat_pass_age_s"] = json!(age);
+            }
+            f
+        }),
         "plan": index.then_some(&s.plan),
         "rung": r.rung.name(),
         "candidates": {
@@ -110,8 +116,11 @@ pub fn write_text(
     }
     if d["fresh"].is_object() {
         let f = &d["fresh"];
+        let age = f["stat_pass_age_s"]
+            .as_u64()
+            .map_or(String::new(), |a| format!(" (stat pass {a} s ago)"));
         source += &format!(
-            " · fresh {} {} ms, {} changed, {} deferred",
+            " · fresh {}{age} {} ms, {} changed, {} deferred",
             f["method"].as_str().unwrap_or(""),
             f["ms"],
             n(&f["changed"]),
