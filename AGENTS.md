@@ -33,6 +33,10 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+When `towerline` is installed, put `towerline run --project greeg --` in front of
+builds, tests, clippy, benchmarks, parity runs, soaks and fuzzing, so they wait for
+a slot shared with other projects' heavy runs (`references/DEVELOPMENT.md`).
+
 Before handoff, review correctness/edge cases, architecture/maintainability,
 and security/performance/compatibility/delivery risks. Report measurements,
 checks run, and remaining limitations; update docs when behavior changes.
