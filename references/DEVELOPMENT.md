@@ -12,6 +12,14 @@ python3 bench/bench.py speed --corpora tokio,ktor,django # hyperfine protocol
 python3 bench/bench.py oracle tokio django TypeScript-5.9 # SCIP accuracy oracle
 ```
 
+On a machine shared with other projects,
+[Towerline](https://github.com/thiagodmont/towerline) gives their heavy runs one
+queue: `towerline run --project greeg -- cargo test --workspace --locked` waits
+for a free slot, runs the command here and exits with its code. When it is
+installed, run builds, tests, clippy, benchmarks, parity runs, soaks and fuzzing
+that way. Benchmarks need it most: one taken while another project's suite runs
+measures that suite too. `towerline ls` shows what runs and waits.
+
 CI runs build, tests, clippy, a binary-size gate, the rg parity suite and the
 small-corpus speed protocol, on Linux. macOS minutes cost 10x Linux ones, so
 the test suite runs on macOS in the macos workflow, for pull requests and
