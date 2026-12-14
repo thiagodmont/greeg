@@ -1,0 +1,21 @@
+AGENTS.md
+  s_e3e3edcd6b45d4::t_193ac3aaf378c4 36-39
+references/DEVELOPMENT.md
+  s_e3e3edcd6b45d4::t_a003284e0e0f06 15-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a5811cdd28f24f03e4baa9ff519758b35ce3f8fc",
+  "prompts": {},
+  "sessions": {
+    "s_e3e3edcd6b45d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7fd6d3f5-309b-402f-a407-4bd22ddd83de",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
