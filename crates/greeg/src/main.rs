@@ -674,6 +674,9 @@ enum HookCmd {
         /// Print what would change without writing
         #[arg(long = "dry-run")]
         dry_run: bool,
+        /// Leave omp's `grep` tool as it is; install only the shell rewrite and the skill file
+        #[arg(long = "no-grep-tool")]
+        no_grep_tool: bool,
     },
     /// Show what the hook does with a Bash COMMAND: the greeg command it would run (exit 0), or `declined: REASON` (exit 1)
     Explain {
@@ -1265,8 +1268,13 @@ fn run() -> Result<()> {
                 which: HookCmd::Codex { uninstall, dry_run },
             } => hook::install_codex(uninstall, dry_run),
             Cmd::Hook {
-                which: HookCmd::Omp { uninstall, dry_run },
-            } => hook::install_omp(uninstall, dry_run),
+                which:
+                    HookCmd::Omp {
+                        uninstall,
+                        dry_run,
+                        no_grep_tool,
+                    },
+            } => hook::install_omp(uninstall, dry_run, !no_grep_tool),
             Cmd::Hook {
                 which: HookCmd::Explain { command, agent },
             } => {

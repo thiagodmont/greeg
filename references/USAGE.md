@@ -397,6 +397,16 @@ Claude Code one: omp decides on the new command as it does on any shell
 command, so a `bash.patterns` rule that allows `rg` does not match `greeg`.
 Sessions that are already running do not load the extension; start a new one.
 
+The same extension re-registers omp's `grep` tool. A plain search (the pattern
+and one folder on disk, no `skip`) is answered by greeg in its own format —
+ranked, definitions first, within a token budget, exact matching, at most
+50 KB — with `case: false` as `--ignore-case` and `gitignore: false` as
+`--no-ignore`. Every other call runs the search omp ships, through omp's own
+delegation: a single file, several paths, globs and exclusions, internal and
+web URLs, archives, line ranges, `skip` pages, a pattern with a newline, and
+anything greeg declines or cannot answer in 25 seconds. `--no-grep-tool`
+installs the shell rewrite and the skill only.
+
 The extension carries an ownership marker, as the skill does. Reinstall
 updates one greeg wrote, and `greeg doctor` reports it; an edited one is
 preserved with a message, and a file without the marker stops the install:

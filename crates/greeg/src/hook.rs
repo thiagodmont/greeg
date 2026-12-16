@@ -171,7 +171,12 @@ and explicit executable paths stay unchanged. omp approves the rewritten
 command as it does any bash command; a `bash.patterns` rule that allows `rg`
 does not match `greeg`, so add one for `greeg` next to it. Another extension
 that also rewrites shell commands can override or be overridden by this one.
-When greeg cannot run, the command runs as it was.
+When greeg cannot run, the command runs as it was. The same extension answers
+omp's `grep` tool from greeg for a plain search of one folder on disk, ranked
+with definitions first; a single file, several paths, globs, URLs, archives,
+line ranges and `skip` pages use the search omp ships, and so does every
+search greeg cannot answer. `greeg hook omp --no-grep-tool` leaves the tool as
+omp ships it.
 ";
 
 fn skill_text(agent: Agent) -> String {
@@ -808,8 +813,9 @@ fn config_root() -> Result<PathBuf> {
     Ok(root)
 }
 
-const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg`. `greeg hook omp`
-// manages this file.
+const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg` and, unless
+// `greeg hook omp --no-grep-tool` was given, answers omp's `grep` tool from
+// greeg for a plain search of one folder. `greeg hook omp` manages this file.
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -881,6 +887,8 @@ async function rewritten(command: string, cwd: string, session: string | undefin
   }
 }
 
+/*@GREP_TOOL@*/
+
 export default function (pi: ExtensionAPI): void {
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash") return;
@@ -890,14 +898,100 @@ export default function (pi: ExtensionAPI): void {
     if (next === null || next === input.command) return;
     return { input: { ...input, command: next } };
   });
+  registerGrepTool(pi);
 }
 "#;
 
+/// The `grep` tool of omp, answered by greeg where greeg can.
+const OMP_GREP_TOOL: &str = r##"// omp's `grep` tool, answered by greeg for a plain search of one folder on
+// disk: ranked, definitions first, within a token budget. Everything else (a
+// single file, several paths, globs, exclusions, URLs, archives, line ranges,
+// pages) runs the tool omp ships.
+function registerGrepTool(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "grep",
+    label: "Grep",
+    description: "Regex: Rust, then PCRE2. `path`: `;`-separated file/dir/glob/URL; default `.`. Default case-sensitive, gitignore respected; `skip` paginates files.\nFile-only selector: `src/foo.ts:50-100`. Literal `\\n` or `\\\\n` enables cross-line.\nBare glob `*.ts` matches any depth; `dir/*.ts` only `dir`'s direct children (`dir/**/*.ts` recurses). A `!glob` entry excludes matching files and folders below the searched paths (`src;!**/*.test.ts`)\nA plain search of one folder on disk (path omitted or a folder, no `skip`) is answered by greeg: ranked, definitions first, within a token budget; its footer says what was left out and how to get it. Everything else runs the search described above.",
+    parameters: pi.zod.object({
+      pattern: pi.zod.string(),
+      path: pi.zod.string().optional(),
+      case: pi.zod.boolean().optional(),
+      gitignore: pi.zod.boolean().optional(),
+      skip: pi.zod.number().nullable().optional(),
+    }),
+    loadMode: "discoverable",
+    readsSkillUris: true,
+    strict: true,
+    approval: args => (/:\//.test(String(args.path ?? "")) ? "exec" : "read"),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const shipped = () => {
+        if (!ctx.invokeTool) throw new Error("grep: the tool omp ships is not reachable from this session");
+        return ctx.invokeTool({ ...params }, { signal, onUpdate });
+      };
+      const folder = plainFolder(params, pi.cwd);
+      if (!folder) return shipped();
+      const answer = await greegSearch(params, folder, pi.cwd, ctx.sessionManager?.getSessionId?.(), signal);
+      return answer ?? shipped();
+    },
+  });
+}
+
+// The one case greeg answers: a pattern and one folder on disk, with nothing
+// else asked for.
+function plainFolder(p: { pattern?: unknown; path?: unknown; gitignore?: unknown; skip?: unknown }, cwd: string): string | null {
+  if (typeof p.pattern !== "string" || p.pattern.trim() === "" || /\\n|\n/.test(p.pattern)) return null;
+  if (p.skip !== undefined && p.skip !== null && p.skip !== 0) return null;
+  const path = typeof p.path === "string" && p.path.trim() !== "" ? p.path.trim() : ".";
+  if (/[;!*?[\]{}:<>|&$'"`\\]/.test(path) || path.includes("://")) return null;
+  try {
+    const folder = resolve(cwd, path);
+    return statSync(folder).isDirectory() ? folder : null;
+  } catch {
+    return null;
+  }
+}
+
+// greeg's answer, or null when greeg could not give one.
+async function greegSearch(p: { pattern: string; case?: boolean; gitignore?: boolean }, folder: string, cwd: string, session: string | undefined, signal: AbortSignal | undefined): Promise<{ content: { type: "text"; text: string }[]; details: { engine: string; exit: number } } | null> {
+  if (signal?.aborted) throw new Error("grep stopped");
+  const args = ["--matching", "exact", "--hidden", "--max-bytes", "50000"];
+  if (p.case === false) args.push("--ignore-case");
+  if (p.gitignore === false) args.push("--no-ignore");
+  if (session) args.push("--session", session);
+  args.push("-e", p.pattern, "--", folder);
+  const answer = await run("greeg", args, { cwd, timeoutMs: 25000, signal });
+  if (answer.code === null || (answer.code !== 0 && answer.code !== 1)) return null;
+  const notes = answer.stderr.trim();
+  const text = answer.stdout.trim() === "" ? "No matches found" : answer.stdout.trimEnd();
+  return {
+    content: [{ type: "text", text: notes === "" ? text : `${text}\n\n${notes}` }],
+    details: { engine: "greeg", exit: answer.code },
+  };
+}
+"##;
+
+const OMP_NO_GREP_TOOL: &str =
+    "// `greeg hook omp --no-grep-tool`: omp's own `grep` tool stays in charge.
+function registerGrepTool(_pi: ExtensionAPI): void {}";
+
 const EXTENSION_MARKER: &str = "\n// greeg-managed-extension:v1 ";
 
-/// The extension file this build writes, for telling it from a foreign file.
-fn omp_extension_body() -> String {
-    OMP_EXTENSION_TEMPLATE.to_owned()
+/// The extension file one install writes: with the `grep` tool, or without.
+fn omp_extension_body(grep_tool: bool) -> String {
+    OMP_EXTENSION_TEMPLATE.replacen(
+        "/*@GREP_TOOL@*/",
+        if grep_tool {
+            OMP_GREP_TOOL
+        } else {
+            OMP_NO_GREP_TOOL
+        },
+        1,
+    )
+}
+
+/// Both files this build writes, for telling either from a foreign file.
+fn omp_extension_bodies() -> [String; 2] {
+    [omp_extension_body(true), omp_extension_body(false)]
 }
 
 /// The extension with the ownership line greeg writes and recognizes.
@@ -943,7 +1037,7 @@ pub fn omp_extension_state() -> Result<Option<ExtensionState>> {
     let path = omp_home()?.join("extensions/greeg.ts");
     let text = crate::hook_config::Config::read(&path)?;
     Ok(
-        match extension_state(text.text(), std::slice::from_ref(&omp_extension_body())) {
+        match extension_state(text.text(), &omp_extension_bodies()) {
             ExtensionState::Missing => None,
             state => Some(state),
         },
@@ -993,11 +1087,11 @@ impl ExtensionAction {
     }
 }
 
-pub fn install_omp(uninstall: bool, dry_run: bool) -> Result<()> {
+pub fn install_omp(uninstall: bool, dry_run: bool, grep_tool: bool) -> Result<()> {
     let home = omp_home()?;
     let ep = home.join("extensions/greeg.ts");
     let kp = home.join("skills/greeg/SKILL.md");
-    let body = omp_extension_body();
+    let body = omp_extension_body(grep_tool);
     let config = crate::hook_config::Config::read(&ep)?;
     let state = extension_state(config.text(), std::slice::from_ref(&body));
     if state == ExtensionState::Foreign && !uninstall {
@@ -1849,40 +1943,63 @@ mod tests {
 
     #[test]
     fn extension_ownership_requires_an_intact_marker() {
-        let current = omp_extension_body();
-        let current = std::slice::from_ref(&current);
-        assert_eq!(extension_state(None, current), ExtensionState::Missing);
-        let installed = managed_extension(&current[0]);
+        let [with_tool, without_tool] = omp_extension_bodies();
+        let both = [with_tool.clone(), without_tool.clone()];
+        assert_eq!(extension_state(None, &both), ExtensionState::Missing);
+        for body in &both {
+            assert_eq!(
+                extension_state(Some(&managed_extension(body)), &both),
+                ExtensionState::Current
+            );
+            assert!(managed_extension(body).ends_with("\n"));
+        }
+        // an install with other options replaces the file it finds
+        let only = [with_tool.clone()];
         assert_eq!(
-            extension_state(Some(&installed), current),
-            ExtensionState::Current
+            extension_state(Some(&managed_extension(&without_tool)), &only),
+            ExtensionState::Outdated
         );
-        assert!(installed.ends_with("\n"));
         let older = managed_extension("// an older release\n");
         assert_eq!(
-            extension_state(Some(&older), current),
+            extension_state(Some(&older), &both),
             ExtensionState::Outdated
         );
         assert_eq!(
-            extension_state(Some("// someone else's extension\n"), current),
+            extension_state(Some("// someone else's extension\n"), &both),
             ExtensionState::Foreign
         );
         for changed in [
             format!("{older}// user edit\n"),
             older.replace("blake3=", "sha256="),
-            installed.replace(r#"run("greeg""#, r#"run("seek""#),
+            managed_extension(&with_tool).replace("name: \"grep\"", "name: \"seek\""),
         ] {
             assert_eq!(
-                extension_state(Some(&changed), current),
+                extension_state(Some(&changed), &both),
                 ExtensionState::Edited,
                 "{changed}"
             );
         }
         // a marker of another shape is no marker
         assert_eq!(
-            extension_state(Some(&older.replace(":v1 ", ":v2 ")), current),
+            extension_state(Some(&older.replace(":v1 ", ":v2 ")), &both),
             ExtensionState::Foreign
         );
+    }
+
+    #[test]
+    fn the_extension_is_written_with_or_without_the_grep_tool() {
+        let with_tool = omp_extension_body(true);
+        let without_tool = omp_extension_body(false);
+        assert!(!with_tool.contains("/*@GREP_TOOL@*/"));
+        assert!(with_tool.contains("pi.registerTool({"));
+        assert!(with_tool.contains("name: \"grep\""));
+        assert!(with_tool.contains("ctx.invokeTool("));
+        assert!(!without_tool.contains("pi.registerTool("));
+        assert!(without_tool.contains("function registerGrepTool(_pi: ExtensionAPI): void {}"));
+        for body in [&with_tool, &without_tool] {
+            assert!(body.contains(r#"run("greeg", ["hook", "run", "--agent", "omp"]"#));
+            assert!(body.contains("registerGrepTool(pi);"));
+        }
     }
 
     #[test]

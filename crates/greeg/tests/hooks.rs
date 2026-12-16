@@ -1740,6 +1740,8 @@ fn omp_install_writes_the_extension_and_the_skill() {
     );
     assert!(extension.contains(r#"run("greeg", ["hook", "run", "--agent", "omp"]"#));
     assert!(extension.contains(r#"pi.on("tool_call""#));
+    assert!(extension.contains("name: \"grep\""));
+    assert!(extension.contains("ctx.invokeTool("));
     assert!(extension.contains("\n// greeg-managed-extension:v1 agent=omp blake3="));
     let skill = fs::read_to_string(&kp).unwrap();
     assert!(skill.starts_with("---\nname: greeg\n"), "{skill}");
@@ -1756,6 +1758,31 @@ fn omp_install_writes_the_extension_and_the_skill() {
     assert!(report.contains("managed skill written"), "{out:?}");
     assert!(report.contains("start a new omp session"), "{out:?}");
     assert!(report.contains(&home.display().to_string()), "{out:?}");
+}
+
+/// `--no-grep-tool` leaves omp's own `grep` tool in charge; each variant is
+/// current to a reinstall and to `greeg doctor`, and a reinstall switches
+/// between them.
+#[test]
+fn omp_no_grep_tool_leaves_the_grep_tool_alone() {
+    let f = Fixture::new();
+    let ep = omp_home(&f).join("extensions/greeg.ts");
+    let doctor = || {
+        let out = f.command(BIN).arg("doctor").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        said(&out)
+    };
+    for (args, registers) in [(&["--no-grep-tool"][..], false), (&[][..], true)] {
+        let out = omp_install(&f, args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(said(&out).contains("managed extension written"), "{out:?}");
+        let text = fs::read_to_string(&ep).unwrap();
+        assert_eq!(text.contains("pi.registerTool("), registers, "{text}");
+        assert!(text.contains(r#"pi.on("tool_call""#));
+        assert!(doctor().contains("\nextension omp current\n"));
+        let out = omp_install(&f, args);
+        assert!(said(&out).contains("extension already current"), "{out:?}");
+    }
 }
 
 #[test]

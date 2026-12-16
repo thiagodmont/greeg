@@ -77,6 +77,11 @@ This installs two things, and **you don't change how you prompt**:
   with the original tool.
 - a **skill file** that teaches the agent greeg's symbol commands.
 
+In omp, the extension also answers the agent's `grep` tool from greeg for a
+plain search of one folder (ranked, definitions first). Everything else — a
+single file, globs, URLs, line ranges, pages — runs the search omp ships.
+`greeg hook omp --no-grep-tool` leaves the tool as it is.
+
 Add `--dry-run` to preview the install, or `--uninstall` to remove it.
 `greeg hook explain 'grep -rn foo src'` shows what the hook would do with a
 command. After you upgrade greeg, run the hook command again to update the
