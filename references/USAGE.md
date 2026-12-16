@@ -385,9 +385,12 @@ supported subset and validation limits.
 
 omp has no hook configuration to edit: it loads an extension by its location.
 `greeg hook omp` writes `extensions/greeg.ts` in the omp agent directory, which
-it resolves as omp does: `$PI_CODING_AGENT_DIR` when set, else
-`$HOME/$PI_CONFIG_DIR/agent` (`.omp` by default), and `profiles/<name>/agent`
-under that root when `PI_PROFILE` names a profile. The extension runs
+it resolves as omp does at startup. With a profile named by `OMP_PROFILE`, or
+by `PI_PROFILE` when `OMP_PROFILE` is unset (`default` is no profile), it is
+`profiles/<name>/agent` and omp ignores `PI_CODING_AGENT_DIR`. Otherwise it is
+`$PI_CODING_AGENT_DIR` when set, else `agent` under omp's config root,
+`$HOME/$PI_CONFIG_DIR` (`.omp` by default; an absolute `PI_CONFIG_DIR` is
+joined under `$HOME` as well). The extension runs
 `greeg hook run --agent omp` on every shell call and replaces the command only
 when greeg answers, and `skills/greeg/SKILL.md` next to it. The rewrite is the
 Claude Code one: omp decides on the new command as it does on any shell

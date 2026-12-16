@@ -666,7 +666,7 @@ enum HookCmd {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// omp (Oh My Pi): an extension in omp's agent directory ($PI_CODING_AGENT_DIR, else ~/.omp/agent) that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it
+    /// omp (Oh My Pi): an extension in omp's agent directory that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it. The directory is $PI_CODING_AGENT_DIR when set, else ~/.omp/agent (or $HOME/$PI_CONFIG_DIR/agent), and profiles/<name>/agent under that root when OMP_PROFILE or PI_PROFILE names a profile
     Omp {
         /// Remove the extension and the skill file
         #[arg(long)]

@@ -49,6 +49,7 @@ impl Fixture {
             .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("PI_CONFIG_DIR")
             .env_remove("PI_PROFILE")
+            .env_remove("OMP_PROFILE")
             .env_remove("RIPGREP_CONFIG_PATH");
         c
     }
@@ -1783,8 +1784,8 @@ fn omp_install_honours_the_agent_directory_variable() {
 }
 
 /// omp keeps its agent directory under `$HOME/$PI_CONFIG_DIR`, `.omp` by
-/// default, and a `PI_PROFILE` wins over `PI_CODING_AGENT_DIR`; the install
-/// resolves it the same way, or omp would never load the file.
+/// default, and a profile wins over `PI_CODING_AGENT_DIR`; the install resolves
+/// it the same way, or omp would never load the file.
 #[test]
 fn omp_install_resolves_the_agent_directory_as_omp_does() {
     let f = Fixture::new();
@@ -1830,6 +1831,67 @@ fn omp_install_resolves_the_agent_directory_as_omp_does() {
         assert!(out.status.success(), "{out:?}");
     }
     assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+
+    // omp reads OMP_PROFILE first, even when it is empty
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp", "--dry-run"])
+        .env("OMP_PROFILE", "home")
+        .env("PI_PROFILE", "work")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("profiles/home/agent/extensions/greeg.ts"),
+        "{said}"
+    );
+    assert!(!said.contains("profiles/work"), "{said}");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("OMP_PROFILE", "")
+        .env("PI_PROFILE", "work")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+
+    // an absolute PI_CONFIG_DIR lands under $HOME, as omp joins it
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", "/elsewhere/omp")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        home.join("elsewhere/omp/agent/extensions/greeg.ts")
+            .is_file(),
+        "{out:?}"
+    );
+
+    // an explicit agent directory needs no HOME
+    let agent_dir = f.0.join("no-home/agent");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env_remove("HOME")
+        .env("PI_CODING_AGENT_DIR", &agent_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(agent_dir.join("extensions/greeg.ts").is_file());
+
+    // a profile is a name, not a path
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("OMP_PROFILE", "../elsewhere")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid omp profile"), "{stderr}");
 }
 
 #[test]

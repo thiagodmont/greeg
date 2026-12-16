@@ -763,27 +763,41 @@ pub fn install_codex(uninstall: bool, dry_run: bool) -> Result<()> {
 // omp: an extension file in the agent directory
 // ---------------------------------------------------------------------------
 
-/// omp's agent directory, resolved as omp does: `<config root>/profiles/<name>/agent`
-/// when `PI_PROFILE` names a profile, else `$PI_CODING_AGENT_DIR` when set, else
-/// `<config root>/agent`. The config root is `$HOME/$PI_CONFIG_DIR`, `.omp` by
-/// default. A profile makes omp ignore `PI_CODING_AGENT_DIR`.
+/// omp's agent directory, resolved as omp resolves it at startup: with a
+/// profile named by `OMP_PROFILE`, or by `PI_PROFILE` when `OMP_PROFILE` is
+/// unset, `<config root>/profiles/<name>/agent`; else `$PI_CODING_AGENT_DIR`
+/// when set; else `<config root>/agent`. A profile makes omp ignore
+/// `PI_CODING_AGENT_DIR`.
 fn omp_home() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    let config_dir = std::env::var_os("PI_CONFIG_DIR")
-        .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| ".omp".into());
-    let root = PathBuf::from(home).join(config_dir);
-    let profile = std::env::var_os("PI_PROFILE")
-        .and_then(|p| p.into_string().ok())
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty() && p != "default");
-    if let Some(profile) = profile {
-        return Ok(root.join("profiles").join(profile).join("agent"));
+    let profile = match std::env::var_os("OMP_PROFILE") {
+        Some(p) => p,
+        None => std::env::var_os("PI_PROFILE").unwrap_or_default(),
+    };
+    let profile = profile.to_string_lossy().trim().to_owned();
+    if !profile.is_empty() && profile != "default" {
+        if profile == "." || profile == ".." || profile.contains(['/', '\\']) {
+            bail!("invalid omp profile {profile:?}: a profile is a name, not a path");
+        }
+        return Ok(config_root()?.join("profiles").join(profile).join("agent"));
     }
     if let Some(d) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(d));
     }
-    Ok(root.join("agent"))
+    Ok(config_root()?.join("agent"))
+}
+
+/// `$HOME` joined with `$PI_CONFIG_DIR` the way omp joins it, `.omp` by
+/// default: an absolute `PI_CONFIG_DIR` also lands under `$HOME`.
+fn config_root() -> Result<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").context("HOME not set")?);
+    let dir = std::env::var_os("PI_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".omp".into());
+    let dir = PathBuf::from(dir);
+    match dir.strip_prefix("/") {
+        Ok(relative) => Ok(home.join(relative)),
+        Err(_) => Ok(home.join(dir)),
+    }
 }
 
 const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg`. `greeg hook omp`
