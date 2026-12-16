@@ -20,7 +20,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 use crate::rewrite::{Rewrite, rewrite_full};
@@ -786,18 +786,26 @@ fn omp_home() -> Result<PathBuf> {
     Ok(config_root()?.join("agent"))
 }
 
-/// `$HOME` joined with `$PI_CONFIG_DIR` the way omp joins it, `.omp` by
-/// default: an absolute `PI_CONFIG_DIR` also lands under `$HOME`.
+/// `$HOME` joined with `$PI_CONFIG_DIR` the way omp's `path.join` does, `.omp`
+/// by default: an absolute `PI_CONFIG_DIR` also lands under `$HOME`, and `.`
+/// and `x/..` are dropped lexically, so `blocked/../.omp` is `.omp` even when
+/// `blocked` is a regular file.
 fn config_root() -> Result<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME not set")?);
     let dir = std::env::var_os("PI_CONFIG_DIR")
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| ".omp".into());
-    let dir = PathBuf::from(dir);
-    match dir.strip_prefix("/") {
-        Ok(relative) => Ok(home.join(relative)),
-        Err(_) => Ok(home.join(dir)),
+    let mut root = home;
+    for component in Path::new(&dir).components() {
+        match component {
+            Component::Normal(name) => root.push(name),
+            Component::ParentDir => {
+                root.pop();
+            }
+            _ => {}
+        }
     }
+    Ok(root)
 }
 
 const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg`. `greeg hook omp`

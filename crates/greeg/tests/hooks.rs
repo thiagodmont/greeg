@@ -1850,11 +1850,12 @@ fn omp_install_resolves_the_agent_directory_as_omp_does() {
         .command(BIN)
         .args(["hook", "omp"])
         .env("OMP_PROFILE", "")
-        .env("PI_PROFILE", "work")
+        .env("PI_PROFILE", "night")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+    assert!(!home.join(".omp/profiles/night").exists(), "{out:?}");
 
     // an absolute PI_CONFIG_DIR lands under $HOME, as omp joins it
     let out = f
@@ -1869,6 +1870,17 @@ fn omp_install_resolves_the_agent_directory_as_omp_does() {
             .is_file(),
         "{out:?}"
     );
+
+    // `..` is dropped lexically, as omp's path.join does, even behind a file
+    fs::write(home.join("blocked"), "not a directory").unwrap();
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", "blocked/../.omp")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
 
     // an explicit agent directory needs no HOME
     let agent_dir = f.0.join("no-home/agent");
