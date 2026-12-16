@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "session_id": "171bda56-59a6-4b74-a41b-461131a705f4",
+  "cwd": "@CWD@",
+  "tool_input": {
+    "command": "@COMMAND@"
+  }
+}
