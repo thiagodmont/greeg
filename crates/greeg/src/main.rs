@@ -556,7 +556,7 @@ enum Cmd {
     },
     /// Print the man page (roff) to stdout
     Man,
-    /// Agent integrations: `greeg hook claude` / `greeg hook codex` install the rg→greeg hook and the skill file
+    /// Agent integrations: `greeg hook claude` / `greeg hook codex` / `greeg hook omp` install the rg→greeg hook and the skill file
     Hook {
         #[command(subcommand)]
         which: HookCmd,
@@ -660,6 +660,15 @@ enum HookCmd {
     /// Codex: the same hook as `[[hooks.PreToolUse]]` in $CODEX_HOME/config.toml (default ~/.codex), and skills/greeg/SKILL.md next to it; trust it with /hooks in Codex
     Codex {
         /// Remove the hook and the skill file
+        #[arg(long)]
+        uninstall: bool,
+        /// Print what would change without writing
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// omp (Oh My Pi): an extension in $PI_CODING_AGENT_DIR/extensions/greeg.ts (default ~/.omp/agent) that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it
+    Omp {
+        /// Remove the extension and the skill file
         #[arg(long)]
         uninstall: bool,
         /// Print what would change without writing
@@ -1256,6 +1265,9 @@ fn run() -> Result<()> {
                 which: HookCmd::Codex { uninstall, dry_run },
             } => hook::install_codex(uninstall, dry_run),
             Cmd::Hook {
+                which: HookCmd::Omp { uninstall, dry_run },
+            } => hook::install_omp(uninstall, dry_run),
+            Cmd::Hook {
                 which: HookCmd::Explain { command, agent },
             } => {
                 if !hook::explain(&command, agent)? {
@@ -1518,6 +1530,9 @@ fn writes(cmd: &Cmd) -> Option<&'static str> {
         Cmd::Hook {
             which: HookCmd::Codex { dry_run: false, .. },
         } => Some("hook codex"),
+        Cmd::Hook {
+            which: HookCmd::Omp { dry_run: false, .. },
+        } => Some("hook omp"),
         Cmd::Stats {
             which: Some(which), ..
         } => match which {

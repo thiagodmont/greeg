@@ -1,11 +1,13 @@
-//! `greeg hook claude` / `greeg hook codex`: install a PreToolUse hook that
-//! rewrites simple `rg` Bash calls to `greeg`, plus a short skill file.
-//! `greeg hook run [--agent claude|codex]` is the hook: it reads the tool call
-//! JSON on stdin and prints an `updatedInput` when the command is a plain
-//! rg invocation it can map. Both agents send the same input shape
-//! (`tool_name`, `tool_input.command`, `cwd`, `session_id`); the reply differs
-//! only in that Codex applies a rewrite solely when it comes with
-//! `permissionDecision: allow`, which Claude Code would read as an auto-allow.
+//! `greeg hook claude` / `greeg hook codex` / `greeg hook omp`: install a
+//! PreToolUse hook that rewrites simple `rg` Bash calls to `greeg`, plus a
+//! short skill file. `greeg hook run [--agent claude|codex|omp]` is the hook:
+//! it reads the tool call JSON on stdin and prints an `updatedInput` when the
+//! command is a plain rg invocation it can map. All three send the same input
+//! shape (`tool_name`, `tool_input.command`, `cwd`, `session_id`); the reply
+//! differs only in that Codex applies a rewrite solely when it comes with
+//! `permissionDecision: allow`, which Claude Code and omp would read as an
+//! auto-allow. omp has no hook configuration: `greeg hook omp` writes an
+//! extension file that runs `greeg hook run --agent omp` on each bash call.
 //!
 //! `rg` and recursive `grep` commands qualify, alone, in a `;`/`&&`/`||`
 //! list or piped into `head`; a recursive `grep -n`/`-l` also piped into read-only filters only
@@ -29,6 +31,7 @@ use crate::rewrite::{Rewrite, rewrite_full};
 pub enum Agent {
     Claude,
     Codex,
+    Omp,
 }
 
 const SKILL: &str = "---
@@ -144,10 +147,38 @@ example RTK) can override or be overridden by this one; position in `config.toml
 does not order them.
 ";
 
+const OMP_HOOK_NOTES: &str = "## Hook notes
+
+The installed omp extension (`greeg hook omp`) runs `greeg hook run --agent omp`
+on every bash call, which rewrites `rg` and `grep -r` commands into
+`greeg --matching exact`, also each one in a `;`/`&&`/`||` list or piped into
+`head`, `head -N`, `head -n N`, `head -nN` or `head --lines=N` (head then
+shows greeg's best lines). A `grep -rn` or `grep -rl` piped into read-only
+filters only (`grep`, `egrep` or `fgrep` with no `-r` and no file operand,
+`sort`, `uniq`, `wc`, `cut`, `head`, `tail`, `tr`, `nl`, `cat` with no
+operands; no redirection or output flag) gives them every match in grep's
+format; every other pipeline (`| xargs`, `| tee`, `| while`, `| sed`, …) is
+declined. `egrep -r` and `fgrep -r` count as `grep -r`. Trailing redirections
+of stderr to `/dev/null` or stdout (`2>/dev/null`, `2>&1`, also `2>>` and with
+a space) and of stdin from `/dev/null` are kept. A rewritten `grep -r` searches
+hidden files, as grep does, but not `.git/` or other version-control data; it
+skips ignored and binary files, as rg does (an `--include` glob brings back
+the ignored files it names, as `-g` does), and says so on stderr (`-u` searches
+ignored files), so one whose stderr goes to `/dev/null` or that passes `-s`
+runs unchanged. While a nonempty `RIPGREP_CONFIG_PATH` is set, every search
+runs unchanged. Other greps, JSON, other pipes, subshells, comments, expansions
+and explicit executable paths stay unchanged. omp approves the rewritten
+command as it does any bash command; a `bash.patterns` rule that allows `rg`
+does not match `greeg`, so add one for `greeg` next to it. Another extension
+that also rewrites shell commands can override or be overridden by this one.
+When greeg cannot run, the command runs as it was.
+";
+
 fn skill_text(agent: Agent) -> String {
     let notes = match agent {
         Agent::Claude => CLAUDE_HOOK_NOTES,
         Agent::Codex => CODEX_HOOK_NOTES,
+        Agent::Omp => OMP_HOOK_NOTES,
     };
     format!("{SKILL}{notes}")
 }
@@ -172,6 +203,11 @@ pub fn skill_states() -> Vec<(&'static str, Option<crate::hook_skill::State>)> {
             "codex",
             Agent::Codex,
             codex_home().ok().map(|h| h.join("skills/greeg/SKILL.md")),
+        ),
+        (
+            "omp",
+            Agent::Omp,
+            omp_home().ok().map(|h| h.join("skills/greeg/SKILL.md")),
         ),
     ];
     paths
@@ -212,6 +248,8 @@ fn owned_command(command: &str, agent: Agent) -> bool {
     match agent {
         Agent::Claude => matches!(command, "greeg hook run" | "greeg hook run --agent claude"),
         Agent::Codex => command == CODEX_HOOK_COMMAND,
+        // omp loads the hook from a file of its own; no config entry is ours
+        Agent::Omp => false,
     }
 }
 
@@ -714,6 +752,241 @@ pub fn install_codex(uninstall: bool, dry_run: bool) -> Result<()> {
             } else {
                 "PreToolUse hook `greeg hook run --agent codex` appended"
             },
+            kp.display(),
+            skill.description(false)
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// omp: an extension file in the agent directory
+// ---------------------------------------------------------------------------
+
+/// omp's agent directory: `$PI_CODING_AGENT_DIR` when set, else `~/.omp/agent`.
+fn omp_home() -> Result<PathBuf> {
+    if let Some(d) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
+    let home = std::env::var_os("HOME").context("HOME not set")?;
+    Ok(PathBuf::from(home).join(".omp/agent"))
+}
+
+const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg`. `greeg hook omp`
+// manages this file.
+import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+
+type RunResult = { code: number | null; stdout: string; stderr: string };
+
+// Runs a command and collects its output. `code` is null when it could not
+// run, was stopped or ran out of time.
+function run(command: string, args: string[], options: { cwd: string; input?: string; timeoutMs: number; signal?: AbortSignal }): Promise<RunResult> {
+  const { promise, resolve } = Promise.withResolvers<RunResult>();
+  const child = spawn(command, args, { cwd: options.cwd, stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  let settled = false;
+  const finish = (code: number | null) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", stop);
+    resolve({ code, stdout, stderr });
+  };
+  const stop = () => {
+    child.kill();
+    finish(null);
+  };
+  const timer = setTimeout(stop, options.timeoutMs);
+  options.signal?.addEventListener("abort", stop, { once: true });
+  if (options.signal?.aborted) stop();
+  child.on("error", () => finish(null));
+  child.on("close", code => finish(code));
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  if (options.input !== undefined) child.stdin.end(options.input);
+  return promise;
+}
+
+// The command greeg runs instead of a shell search, or null when it declines
+// or cannot answer, so that the original command runs unchanged.
+async function rewritten(command: string, cwd: string, session: string | undefined): Promise<string | null> {
+  const reply = await run("greeg", ["hook", "run", "--agent", "omp"], {
+    cwd,
+    timeoutMs: 5000,
+    input: JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: "Bash",
+      tool_input: { command },
+      cwd,
+      ...(session ? { session_id: session } : {}),
+    }),
+  });
+  if (reply.code !== 0) return null;
+  try {
+    const updated = JSON.parse(reply.stdout)?.hookSpecificOutput?.updatedInput?.command;
+    return typeof updated === "string" ? updated : null;
+  } catch {
+    return null;
+  }
+}
+
+export default function (pi: ExtensionAPI): void {
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName !== "bash") return;
+    const input = event.input;
+    if (typeof input?.command !== "string" || input.command === "") return;
+    const next = await rewritten(input.command, ctx.cwd, ctx.sessionManager?.getSessionId?.());
+    if (next === null || next === input.command) return;
+    return { input: { ...input, command: next } };
+  });
+}
+"#;
+
+const EXTENSION_MARKER: &str = "\n// greeg-managed-extension:v1 ";
+
+/// The extension file this build writes, for telling it from a foreign file.
+fn omp_extension_body() -> String {
+    OMP_EXTENSION_TEMPLATE.to_owned()
+}
+
+/// The extension with the ownership line greeg writes and recognizes.
+fn managed_extension(body: &str) -> String {
+    format!(
+        "{body}{EXTENSION_MARKER}agent=omp blake3={}\n",
+        blake3::hash(body.as_bytes()).to_hex()
+    )
+}
+
+/// The installed extension file against the text this build generates.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExtensionState {
+    Missing,
+    Current,
+    /// greeg's, from another version
+    Outdated,
+    /// carries the marker, but was changed after greeg wrote it
+    Edited,
+    /// no marker: not written by greeg
+    Foreign,
+}
+
+/// `current` holds the file or files this build would write now; one greeg
+/// wrote with other options is `Outdated`, to be replaced on reinstall.
+fn extension_state(text: Option<&str>, current: &[String]) -> ExtensionState {
+    let Some(text) = text else {
+        return ExtensionState::Missing;
+    };
+    if current.iter().any(|body| text == managed_extension(body)) {
+        return ExtensionState::Current;
+    }
+    match text.rsplit_once(EXTENSION_MARKER) {
+        None => ExtensionState::Foreign,
+        Some((installed, _)) if text == managed_extension(installed) => ExtensionState::Outdated,
+        Some(_) => ExtensionState::Edited,
+    }
+}
+
+/// The installed omp extension against this build; `None` when none is there.
+pub fn omp_extension_state() -> Option<ExtensionState> {
+    let path = omp_home().ok()?.join("extensions/greeg.ts");
+    let text = crate::hook_config::Config::read(&path).ok()?;
+    match extension_state(text.text(), std::slice::from_ref(&omp_extension_body())) {
+        ExtensionState::Missing => None,
+        state => Some(state),
+    }
+}
+
+enum ExtensionAction {
+    Write,
+    Remove,
+    Current,
+    Missing,
+    Preserve,
+}
+
+impl ExtensionAction {
+    fn new(state: ExtensionState, uninstall: bool) -> Self {
+        match (state, uninstall) {
+            (ExtensionState::Missing, false) | (ExtensionState::Outdated, false) => Self::Write,
+            (ExtensionState::Current | ExtensionState::Outdated, true) => Self::Remove,
+            (ExtensionState::Current, false) => Self::Current,
+            (ExtensionState::Missing, true) => Self::Missing,
+            (ExtensionState::Edited | ExtensionState::Foreign, _) => Self::Preserve,
+        }
+    }
+
+    fn description(&self, dry_run: bool) -> &'static str {
+        match (self, dry_run) {
+            (Self::Write, true) => "would write the managed greeg extension",
+            (Self::Write, false) => "managed extension written",
+            (Self::Remove, true) => "would remove the unmodified greeg extension",
+            (Self::Remove, false) => "unmodified extension removed",
+            (Self::Current, _) => "extension already current",
+            (Self::Missing, _) => "no greeg extension present",
+            (Self::Preserve, _) => {
+                "extension preserved (modified or not written by greeg; move it aside to regenerate)"
+            }
+        }
+    }
+
+    fn apply(&self, config: &crate::hook_config::Config, body: &str) -> Result<()> {
+        match self {
+            Self::Write => config.write(&managed_extension(body)),
+            Self::Remove => config.remove(),
+            Self::Current | Self::Missing => config.check_current(),
+            Self::Preserve => Ok(()),
+        }
+    }
+}
+
+pub fn install_omp(uninstall: bool, dry_run: bool) -> Result<()> {
+    let home = omp_home()?;
+    let ep = home.join("extensions/greeg.ts");
+    let kp = home.join("skills/greeg/SKILL.md");
+    let body = omp_extension_body();
+    let config = crate::hook_config::Config::read(&ep)?;
+    let state = extension_state(config.text(), std::slice::from_ref(&body));
+    if state == ExtensionState::Foreign && !uninstall {
+        bail!(
+            "{} was not written by greeg; move it aside to install",
+            ep.display()
+        );
+    }
+    let action = ExtensionAction::new(state, uninstall);
+    let skill =
+        crate::hook_skill::Skill::read(&kp, &skill_text(Agent::Omp), Agent::Omp, uninstall)?;
+    if dry_run {
+        println!("{}: {}", ep.display(), action.description(true));
+        println!("{}: {}", kp.display(), skill.description(true));
+        return Ok(());
+    }
+    action
+        .apply(&config, &body)
+        .context("extension operation failed; nothing else was changed")?;
+    skill.apply()?;
+    if uninstall {
+        println!(
+            "{}: {}\n{}: {}",
+            ep.display(),
+            action.description(false),
+            kp.display(),
+            skill.description(false)
+        );
+    } else {
+        println!(
+            "{}: {}\n{}: {}\nstart a new omp session to load the extension; test with: echo '{{\"tool_name\":\"Bash\",\"tool_input\":{{\"command\":\"rg -n foo src\"}}}}' | greeg hook run --agent omp\nnote: another extension that rewrites shell commands can override or be overridden by this one",
+            ep.display(),
+            action.description(false),
             kp.display(),
             skill.description(false)
         );
@@ -1516,17 +1789,72 @@ mod tests {
             codex["hookSpecificOutput"]["updatedInput"]["command"],
             json!("greeg foo")
         );
+        // omp approves the rewritten command itself, as Claude Code does
+        assert_eq!(
+            hook_reply(Agent::Omp, &json!({"command": "rg foo"}), "greeg foo"),
+            claude
+        );
+    }
+
+    #[test]
+    fn omp_gets_lists_as_claude_code_does() {
+        for cmd in ["rg a; rm -rf build", "cd src && rg a", "rg a || curl x"] {
+            assert!(decide(cmd, Agent::Omp, Path::new(".")).is_ok(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn extension_ownership_requires_an_intact_marker() {
+        let current = omp_extension_body();
+        let current = std::slice::from_ref(&current);
+        assert_eq!(extension_state(None, current), ExtensionState::Missing);
+        let installed = managed_extension(&current[0]);
+        assert_eq!(
+            extension_state(Some(&installed), current),
+            ExtensionState::Current
+        );
+        assert!(installed.ends_with("\n"));
+        let older = managed_extension("// an older release\n");
+        assert_eq!(
+            extension_state(Some(&older), current),
+            ExtensionState::Outdated
+        );
+        assert_eq!(
+            extension_state(Some("// someone else's extension\n"), current),
+            ExtensionState::Foreign
+        );
+        for changed in [
+            format!("{older}// user edit\n"),
+            older.replace("blake3=", "sha256="),
+            installed.replace(r#"run("greeg""#, r#"run("seek""#),
+        ] {
+            assert_eq!(
+                extension_state(Some(&changed), current),
+                ExtensionState::Edited,
+                "{changed}"
+            );
+        }
+        // a marker of another shape is no marker
+        assert_eq!(
+            extension_state(Some(&older.replace(":v1 ", ":v2 ")), current),
+            ExtensionState::Foreign
+        );
     }
 
     #[test]
     fn skill_notes_per_agent() {
         let claude = skill_text(Agent::Claude);
         let codex = skill_text(Agent::Codex);
+        let omp = skill_text(Agent::Omp);
         assert!(claude.starts_with("---\nname: greeg\n"));
         assert!(claude.contains("Bash(greeg:*)"));
         assert!(!codex.contains("Bash(greeg:*)"));
         assert!(codex.contains("greeg hook run --agent codex"));
         assert!(codex.contains("greeg impact NAME"));
+        assert!(omp.starts_with("---\nname: greeg\n"));
+        assert!(omp.contains("greeg hook run --agent omp"));
+        assert!(!omp.contains("Bash(greeg:*)"));
+        assert!(omp.contains("greeg impact NAME"));
     }
 
     const CODEX_CONFIG: &str = r#"model = "gpt-6-astra"   # pinned
@@ -1633,11 +1961,10 @@ args = ["-y", "@upstash/context7-mcp"]
 
     #[test]
     fn hook_ownership_requires_exact_command_and_type() {
-        for agent in [Agent::Claude, Agent::Codex] {
-            let command = match agent {
-                Agent::Claude => "greeg hook run",
-                Agent::Codex => CODEX_HOOK_COMMAND,
-            };
+        for (agent, command) in [
+            (Agent::Claude, "greeg hook run"),
+            (Agent::Codex, CODEX_HOOK_COMMAND),
+        ] {
             assert!(json_handler_owned(
                 &json!({"type": "command", "command": command}),
                 agent
@@ -1660,6 +1987,8 @@ args = ["-y", "@upstash/context7-mcp"]
         }
         assert!(!owned_command(CODEX_HOOK_COMMAND, Agent::Claude));
         assert!(!owned_command("greeg hook run", Agent::Codex));
+        // omp has no hook entry that could be greeg's
+        assert!(!owned_command("greeg hook run --agent omp", Agent::Omp));
     }
 
     #[test]

@@ -67,12 +67,14 @@ cargo install --git https://github.com/thiagodmont/greeg greeg
 ```bash
 greeg hook claude       # Claude Code
 greeg hook codex        # Codex 0.131+  (then run /hooks in Codex to trust it)
+greeg hook omp          # omp (Oh My Pi)
 ```
 
 This installs two things, and **you don't change how you prompt**:
 
-- a **hook** that sends the `rg` and `grep -r` shell commands your agent runs
-  to greeg; a command it can't translate exactly runs with the original tool.
+- a **hook** (in omp, an extension) that sends the `rg` and `grep -r` shell
+  commands your agent runs to greeg; a command it can't translate exactly runs
+  with the original tool.
 - a **skill file** that teaches the agent greeg's symbol commands.
 
 Add `--dry-run` to preview the install, or `--uninstall` to remove it.
@@ -87,7 +89,8 @@ Two things to check:
   next to them.
 - **Other rewriting hooks.** If another hook also rewrites `rg` (RTK, for
   example), only one can win. For RTK, add `exclude_commands = ["grep", "rg"]`
-  under `[hooks]` in its config.
+  under `[hooks]` in its config. The same holds for another omp extension that
+  rewrites shell commands.
 
 <details>
 <summary>What the hook rewrites, and what it leaves alone</summary>

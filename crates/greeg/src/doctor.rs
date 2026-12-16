@@ -309,6 +309,22 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
+    if let Some(state) = crate::hook::omp_extension_state() {
+        use crate::hook::ExtensionState;
+        let state = match state {
+            ExtensionState::Current => "current",
+            ExtensionState::Outdated => "outdated",
+            ExtensionState::Edited | ExtensionState::Foreign => "edited (left as it is)",
+            ExtensionState::Missing => "none",
+        };
+        writeln!(w, "extension omp {state}")?;
+        if state == "outdated" {
+            advice.push(
+                "the omp extension is from another greeg version: run `greeg hook omp` to update it"
+                    .into(),
+            );
+        }
+    }
     if let Some(m) = &manifest
         && m.files == 0
     {

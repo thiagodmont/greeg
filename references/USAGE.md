@@ -327,11 +327,12 @@ for concurrency and interruption limits.
 
 Generated skills carry a versioned ownership marker and content checksum.
 A new greeg version does not rewrite the skill by itself: run `greeg hook
-claude` or `greeg hook codex` again after upgrading, and `greeg doctor` says
-when an installed skill is outdated. Reinstall updates unmodified managed
-skills, and the unmodified skill of a release from before the marker (0.2 to
-0.6); uninstall removes only those. Edited or unrecognized skills are
-preserved with a message; move one aside before reinstalling to regenerate it.
+claude`, `greeg hook codex` or `greeg hook omp` again after upgrading, and
+`greeg doctor` says when an installed skill is outdated. Reinstall updates
+unmodified managed skills, and the unmodified skill of a release from before
+the marker (0.2 to 0.6); uninstall removes only those. Edited or unrecognized
+skills are preserved with a message; move one aside before reinstalling to
+regenerate it.
 Skill-file symlinks, nonregular files and unreadable content stop the operation
 before configuration changes. Configuration and skill updates are separate
 operations; `--dry-run` previews both and writes neither.
@@ -379,6 +380,24 @@ nonempty inherited `RIPGREP_CONFIG_PATH` also disables rewriting.
 shows the rewrite, or why a command is left alone. See the
 [hook capability matrix](ARCHITECTURE.md#agent-hook-contract) for the
 supported subset and validation limits.
+
+### omp
+
+omp has no hook configuration to edit: it loads an extension by its location.
+`greeg hook omp` writes `extensions/greeg.ts` in the omp agent directory
+(`$PI_CODING_AGENT_DIR`, else `~/.omp/agent`), which runs
+`greeg hook run --agent omp` on every shell call and replaces the command only
+when greeg answers, and `skills/greeg/SKILL.md` next to it. The rewrite is the
+Claude Code one: omp decides on the new command as it does on any shell
+command, so a `bash.patterns` rule that allows `rg` does not match `greeg`.
+Sessions that are already running do not load the extension; start a new one.
+
+The extension carries an ownership marker, as the skill does. Reinstall
+updates one greeg wrote, and `greeg doctor` reports it; an edited one is
+preserved with a message, and a file without the marker stops the install:
+move it aside first. When greeg is missing, fails or does not answer in time,
+the command runs as it was. omp does not tell greeg about other extensions that
+rewrite shell commands, so another one can override or be overridden.
 
 ## Statistics storage
 
