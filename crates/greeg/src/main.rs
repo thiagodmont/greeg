@@ -666,7 +666,7 @@ enum HookCmd {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
-    /// omp (Oh My Pi): an extension in $PI_CODING_AGENT_DIR/extensions/greeg.ts (default ~/.omp/agent) that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it
+    /// omp (Oh My Pi): an extension in omp's agent directory ($PI_CODING_AGENT_DIR, else ~/.omp/agent) that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it
     Omp {
         /// Remove the extension and the skill file
         #[arg(long)]

@@ -384,8 +384,10 @@ supported subset and validation limits.
 ### omp
 
 omp has no hook configuration to edit: it loads an extension by its location.
-`greeg hook omp` writes `extensions/greeg.ts` in the omp agent directory
-(`$PI_CODING_AGENT_DIR`, else `~/.omp/agent`), which runs
+`greeg hook omp` writes `extensions/greeg.ts` in the omp agent directory, which
+it resolves as omp does: `$PI_CODING_AGENT_DIR` when set, else
+`$HOME/$PI_CONFIG_DIR/agent` (`.omp` by default), and `profiles/<name>/agent`
+under that root when `PI_PROFILE` names a profile. The extension runs
 `greeg hook run --agent omp` on every shell call and replaces the command only
 when greeg answers, and `skills/greeg/SKILL.md` next to it. The rewrite is the
 Claude Code one: omp decides on the new command as it does on any shell
@@ -395,9 +397,10 @@ Sessions that are already running do not load the extension; start a new one.
 The extension carries an ownership marker, as the skill does. Reinstall
 updates one greeg wrote, and `greeg doctor` reports it; an edited one is
 preserved with a message, and a file without the marker stops the install:
-move it aside first. When greeg is missing, fails or does not answer in time,
-the command runs as it was. omp does not tell greeg about other extensions that
-rewrite shell commands, so another one can override or be overridden.
+move it aside first. When greeg is missing, fails or has not answered in 5
+seconds, the command runs as it was. omp does not tell greeg about other
+extensions that rewrite shell commands, so another one can override or be
+overridden.
 
 ## Statistics storage
 

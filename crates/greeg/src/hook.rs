@@ -763,13 +763,27 @@ pub fn install_codex(uninstall: bool, dry_run: bool) -> Result<()> {
 // omp: an extension file in the agent directory
 // ---------------------------------------------------------------------------
 
-/// omp's agent directory: `$PI_CODING_AGENT_DIR` when set, else `~/.omp/agent`.
+/// omp's agent directory, resolved as omp does: `<config root>/profiles/<name>/agent`
+/// when `PI_PROFILE` names a profile, else `$PI_CODING_AGENT_DIR` when set, else
+/// `<config root>/agent`. The config root is `$HOME/$PI_CONFIG_DIR`, `.omp` by
+/// default. A profile makes omp ignore `PI_CODING_AGENT_DIR`.
 fn omp_home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME not set")?;
+    let config_dir = std::env::var_os("PI_CONFIG_DIR")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".omp".into());
+    let root = PathBuf::from(home).join(config_dir);
+    let profile = std::env::var_os("PI_PROFILE")
+        .and_then(|p| p.into_string().ok())
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty() && p != "default");
+    if let Some(profile) = profile {
+        return Ok(root.join("profiles").join(profile).join("agent"));
+    }
     if let Some(d) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(d));
     }
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".omp/agent"))
+    Ok(root.join("agent"))
 }
 
 const OMP_EXTENSION_TEMPLATE: &str = r#"// Rewrites plain `rg` and `grep -r` shell calls to `greeg`. `greeg hook omp`
@@ -813,7 +827,12 @@ function run(command: string, args: string[], options: { cwd: string; input?: st
   child.stderr.on("data", (chunk: string) => {
     stderr += chunk;
   });
-  if (options.input !== undefined) child.stdin.end(options.input);
+  if (options.input !== undefined) {
+    // A child that exits before reading (an older greeg rejects --agent omp)
+    // closes the pipe; that must end as "no answer", not escape the promise.
+    child.stdin.on("error", () => finish(null));
+    child.stdin.end(options.input);
+  }
   return promise;
 }
 
@@ -896,14 +915,17 @@ fn extension_state(text: Option<&str>, current: &[String]) -> ExtensionState {
     }
 }
 
-/// The installed omp extension against this build; `None` when none is there.
-pub fn omp_extension_state() -> Option<ExtensionState> {
-    let path = omp_home().ok()?.join("extensions/greeg.ts");
-    let text = crate::hook_config::Config::read(&path).ok()?;
-    match extension_state(text.text(), std::slice::from_ref(&omp_extension_body())) {
-        ExtensionState::Missing => None,
-        state => Some(state),
-    }
+/// The installed omp extension against this build: `None` when none is there,
+/// an error when one is there but cannot be read.
+pub fn omp_extension_state() -> Result<Option<ExtensionState>> {
+    let path = omp_home()?.join("extensions/greeg.ts");
+    let text = crate::hook_config::Config::read(&path)?;
+    Ok(
+        match extension_state(text.text(), std::slice::from_ref(&omp_extension_body())) {
+            ExtensionState::Missing => None,
+            state => Some(state),
+        },
+    )
 }
 
 enum ExtensionAction {

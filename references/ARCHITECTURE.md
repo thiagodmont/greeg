@@ -467,8 +467,10 @@ skill error can occur after configuration publication and is reported as such.
 
 ### Generated skill ownership
 
-Both installers inspect `SKILL.md` before editing configuration. Generated text
-ends with a `greeg-managed-skill:v1` HTML comment identifying the agent and a
+The Claude Code and Codex installers inspect `SKILL.md` before editing
+configuration, the omp installer, which has none to edit, before publishing its
+extension. Generated text ends with a `greeg-managed-skill:v1` HTML comment
+identifying the agent and a
 BLAKE3 checksum of the generated body. This detects edits; it is not an
 authentication signature against other code running as the same user. Unknown
 marker versions, another agent's marker, checksum mismatches, and unrecognized

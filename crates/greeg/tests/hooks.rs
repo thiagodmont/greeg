@@ -47,6 +47,8 @@ impl Fixture {
             .env_remove("GREEG_SESSION")
             .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CONFIG_DIR")
+            .env_remove("PI_PROFILE")
             .env_remove("RIPGREP_CONFIG_PATH");
         c
     }
@@ -1780,6 +1782,56 @@ fn omp_install_honours_the_agent_directory_variable() {
     assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
 }
 
+/// omp keeps its agent directory under `$HOME/$PI_CONFIG_DIR`, `.omp` by
+/// default, and a `PI_PROFILE` wins over `PI_CODING_AGENT_DIR`; the install
+/// resolves it the same way, or omp would never load the file.
+#[test]
+fn omp_install_resolves_the_agent_directory_as_omp_does() {
+    let f = Fixture::new();
+    let home = f.0.join("home");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", ".elsewhere")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(home.join(".elsewhere/agent/extensions/greeg.ts").is_file());
+    assert!(
+        home.join(".elsewhere/agent/skills/greeg/SKILL.md")
+            .is_file()
+    );
+    assert!(!omp_home(&f).exists());
+
+    let agent_dir = f.0.join("elsewhere/agent");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_PROFILE", "work")
+        .env("PI_CODING_AGENT_DIR", &agent_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        home.join(".omp/profiles/work/agent/extensions/greeg.ts")
+            .is_file()
+    );
+    assert!(!agent_dir.exists());
+
+    // `default` is no profile, and an empty variable is unset
+    for profile in ["default", " "] {
+        let out = f
+            .command(BIN)
+            .args(["hook", "omp"])
+            .env("PI_PROFILE", profile)
+            .env("PI_CONFIG_DIR", "")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+}
+
 #[test]
 fn omp_reinstall_dry_run_and_uninstall() {
     use std::os::unix::fs::MetadataExt;
@@ -2077,4 +2129,18 @@ fn doctor_reports_the_omp_extension_and_skill() {
         report.contains("run `greeg hook omp` to update it"),
         "{report}"
     );
+
+    // a file greeg did not write and one that cannot be read are told apart
+    fs::write(&ep, "// someone else's extension\n").unwrap();
+    let report = doctor();
+    assert!(
+        report.contains("\nextension omp foreign (left as it is)\n"),
+        "{report}"
+    );
+    assert!(report.contains("was not written by greeg"), "{report}");
+
+    fs::write(&ep, [0xff, 0xfe, b'\n']).unwrap();
+    let report = doctor();
+    assert!(report.contains("\nextension omp unreadable ("), "{report}");
+    assert!(!report.contains("extension omp foreign"), "{report}");
 }
