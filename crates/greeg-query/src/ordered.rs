@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 
-type Outcome<R> = std::thread::Result<Vec<Option<R>>>;
+type Outcome<R> = std::thread::Result<Vec<R>>;
 
 /// Items a worker claims at once: one lock and one wake per chunk, not per item.
 pub(crate) const CHUNK: usize = 32;
@@ -17,6 +17,8 @@ struct State<R> {
     claimed: usize,
     emitted: usize,
     done: BTreeMap<usize, Outcome<R>>,
+    /// Results the chunk being emitted hands over while it runs, at most one.
+    live: Option<R>,
     /// The number of chunks, once the items ran out.
     total: Option<usize>,
     stop: bool,
@@ -29,6 +31,7 @@ struct State<R> {
 /// a chunk per worker) ahead of the next one to emit. An error from `emit`
 /// stops the workers and is returned; a panic in `work` is resumed here.
 /// Either sets `stopped`, so a source that waits for its items can end.
+#[cfg(test)]
 pub(crate) fn run<T: Send, S, R: Send>(
     items: impl Iterator<Item = T> + Send,
     threads: usize,
@@ -36,6 +39,28 @@ pub(crate) fn run<T: Send, S, R: Send>(
     stopped: &AtomicBool,
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, T) -> Option<R> + Sync,
+    emit: &mut dyn FnMut(R) -> Result<()>,
+) -> Result<()> {
+    let parts = |s: &mut S, t: T, put: &mut dyn FnMut(R)| {
+        if let Some(r) = work(s, t) {
+            put(r);
+        }
+    };
+    run_parts(items, threads, window, stopped, init, parts, emit)
+}
+
+/// [`run`] for work that hands over several results per item, through the
+/// `put` it is given. Those of the next item to emit reach `emit` while the
+/// work goes on, one at a time. A later item's work stops at its second
+/// result until every earlier item is emitted, so a worker holds at most the
+/// results of its first `put` and the one it waits to hand over.
+pub(crate) fn run_parts<T: Send, S, R: Send>(
+    items: impl Iterator<Item = T> + Send,
+    threads: usize,
+    window: usize,
+    stopped: &AtomicBool,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, T, &mut dyn FnMut(R)) + Sync,
     emit: &mut dyn FnMut(R) -> Result<()>,
 ) -> Result<()> {
     let threads = threads.max(1);
@@ -47,6 +72,7 @@ pub(crate) fn run<T: Send, S, R: Send>(
         claimed: 0,
         emitted: 0,
         done: BTreeMap::new(),
+        live: None,
         total: None,
         stop: false,
     });
@@ -83,9 +109,36 @@ pub(crate) fn run<T: Send, S, R: Send>(
                     }
                     drop(st);
                     let r = catch_unwind(AssertUnwindSafe(|| {
-                        part.into_iter()
-                            .map(|t| work(&mut s, t))
-                            .collect::<Vec<_>>()
+                        let mut acc: Vec<R> = Vec::new();
+                        for t in part {
+                            let mut puts = 0usize;
+                            work(&mut s, t, &mut |r| {
+                                puts += 1;
+                                let mut st = state.lock().unwrap();
+                                if puts > 1 {
+                                    while !st.stop && st.emitted != c {
+                                        st = room.wait(st).unwrap();
+                                    }
+                                }
+                                if st.emitted != c || st.stop {
+                                    acc.push(r);
+                                    return;
+                                }
+                                // the chunk the caller is on: hand over what
+                                // came before, then this, one at a time
+                                for r in acc.drain(..).chain(std::iter::once(r)) {
+                                    while !st.stop && st.live.is_some() {
+                                        st = room.wait(st).unwrap();
+                                    }
+                                    if st.stop {
+                                        return;
+                                    }
+                                    st.live = Some(r);
+                                    ready.notify_one();
+                                }
+                            });
+                        }
+                        acc
                     }));
                     let failed = r.is_err();
                     st = state.lock().unwrap();
@@ -103,6 +156,18 @@ pub(crate) fn run<T: Send, S, R: Send>(
             let r = {
                 let mut st = state.lock().unwrap();
                 loop {
+                    if let Some(r) = st.live.take() {
+                        room.notify_all();
+                        drop(st);
+                        if let Err(e) = emit(r) {
+                            stopped.store(true, Relaxed);
+                            state.lock().unwrap().stop = true;
+                            room.notify_all();
+                            return Err(e);
+                        }
+                        st = state.lock().unwrap();
+                        continue;
+                    }
                     if let Some(r) = st.done.remove(&c) {
                         break r;
                     }
@@ -114,7 +179,7 @@ pub(crate) fn run<T: Send, S, R: Send>(
             };
             match r {
                 Ok(rs) => {
-                    for r in rs.into_iter().flatten() {
+                    for r in rs {
                         if let Err(e) = emit(r) {
                             stopped.store(true, Relaxed);
                             result = Err(e);
@@ -178,6 +243,40 @@ mod tests {
         assert_eq!(started.load(Relaxed), 500);
         // chunks of CHUNK items, at least one per worker beyond the one written
         let bound = (16usize.div_ceil(CHUNK).max(9) + 1) * CHUNK;
+        assert!(lead.load(Relaxed) < bound, "{}", lead.load(Relaxed));
+    }
+
+    #[test]
+    fn an_item_with_several_results_hands_them_over_in_order() {
+        let items: Vec<usize> = (0..200).collect();
+        let (emitted, lead) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut got = Vec::new();
+        run_parts(
+            items.iter().copied(),
+            4,
+            16,
+            &AtomicBool::new(false),
+            || (),
+            |_, i, put| {
+                lead.fetch_max(i.saturating_sub(emitted.load(Relaxed)), Relaxed);
+                let parts = if i == 57 { 10 } else { 1 };
+                for k in 0..parts {
+                    put((i, k));
+                }
+            },
+            &mut |(i, k)| {
+                emitted.store(i, Relaxed);
+                got.push((i, k));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let want: Vec<(usize, usize)> = items
+            .iter()
+            .flat_map(|&i| (0..if i == 57 { 10 } else { 1 }).map(move |k| (i, k)))
+            .collect();
+        assert_eq!(got, want);
+        let bound = (16usize.div_ceil(CHUNK).max(5) + 1) * CHUNK;
         assert!(lead.load(Relaxed) < bound, "{}", lead.load(Relaxed));
     }
 
