@@ -1441,7 +1441,7 @@ fn run_purge(c: &Common, yes: bool) -> Result<()> {
     let scope = match c
         .index_dir
         .clone()
-        .or_else(|| std::env::var_os("GREEG_INDEX_DIR").map(PathBuf::from))
+        .or_else(|| greeg_lang::env::path_var("GREEG_INDEX_DIR"))
     {
         Some(d) => Scope::Chosen(d),
         None => Scope::Cache(greeg_index::cache_base()?),

@@ -3026,7 +3026,13 @@ fn scan_once(o: &Options, bounds: &ScanBounds, out: Option<FileSink>) -> Result<
                 if std::env::var_os("GREEG_DEBUG").is_some() {
                     eprintln!("greeg: index unavailable: {e:#}");
                 }
-                "error".into()
+                if e.chain()
+                    .any(|c| c.to_string() == greeg_index::NO_CACHE_DIR)
+                {
+                    greeg_index::NO_CACHE_DIR.into()
+                } else {
+                    "error".into()
+                }
             }
             Err(_) if handed.get() > 0 => {
                 indexed::mark_corrupt(o);

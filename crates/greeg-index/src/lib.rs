@@ -219,21 +219,26 @@ impl RootId {
 /// `$XDG_CACHE_HOME/greeg` or `~/.cache/greeg` elsewhere. Per-repo index
 /// directories and the opt-in stats live under it.
 pub fn cache_base() -> Result<PathBuf> {
+    use greeg_lang::env::path_var;
+    let home = || path_var("HOME").context(NO_CACHE_DIR);
     Ok(if cfg!(target_os = "macos") {
-        PathBuf::from(std::env::var_os("HOME").context("HOME")?).join("Library/Caches/greeg")
-    } else if let Some(x) = std::env::var_os("XDG_CACHE_HOME") {
-        PathBuf::from(x).join("greeg")
+        home()?.join("Library/Caches/greeg")
+    } else if let Some(x) = path_var("XDG_CACHE_HOME") {
+        x.join("greeg")
     } else {
-        PathBuf::from(std::env::var_os("HOME").context("HOME")?).join(".cache/greeg")
+        home()?.join(".cache/greeg")
     })
 }
+
+/// Why `cache_base` failed; callers that report it match on this text.
+pub const NO_CACHE_DIR: &str = "no cache directory: HOME is unset or empty";
 
 /// The directory that holds everything greeg keeps for `root`: sessions, and
 /// one index per layout and build in `v<N>-<key>/` (ARCHITECTURE.md).
 /// `GREEG_INDEX_DIR` overrides it, as `--index-dir` does (`repo_dir`).
 pub fn repo_dir_for(root: &Path) -> Result<PathBuf> {
-    if let Some(d) = std::env::var_os("GREEG_INDEX_DIR") {
-        return Ok(PathBuf::from(d));
+    if let Some(d) = greeg_lang::env::path_var("GREEG_INDEX_DIR") {
+        return Ok(d);
     }
     let real =
         std::fs::canonicalize(root).with_context(|| format!("canonicalize {}", root.display()))?;
@@ -320,7 +325,7 @@ pub fn owned_ids(extra: Option<&Path>) -> Vec<(u64, u64)> {
 fn owned_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = OWNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     dirs.extend(cache_base().ok());
-    dirs.extend(std::env::var_os("GREEG_INDEX_DIR").map(PathBuf::from));
+    dirs.extend(greeg_lang::env::path_var("GREEG_INDEX_DIR"));
     dirs.extend(extra.map(Path::to_path_buf));
     dirs
 }
