@@ -30,12 +30,20 @@ pub struct ExtraLang {
     pub imports: Vec<String>,
 }
 
-pub fn lang_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("GREEG_LANG_DIR") {
-        return Some(PathBuf::from(d));
+/// The language directory, or why there is none: `GREEG_LANG_DIR` must be
+/// absolute, and the default needs a non-empty `HOME`.
+pub fn lang_dir() -> Result<PathBuf, String> {
+    if let Some(d) = crate::env::path_var("GREEG_LANG_DIR") {
+        if !d.is_absolute() {
+            return Err(format!(
+                "GREEG_LANG_DIR is not an absolute path: {}",
+                d.display()
+            ));
+        }
+        return Ok(d);
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/greeg/lang"))
+    let home = crate::env::path_var("HOME").ok_or("HOME is unset or empty")?;
+    Ok(home.join(".config/greeg/lang"))
 }
 
 /// Minimal TOML subset: `key = "string"` and `key = ["a", "b"]`, one per line.
@@ -130,7 +138,7 @@ fn load_dir(dir: &Path) -> Option<ExtraLang> {
 pub fn registry() -> &'static [ExtraLang] {
     static R: OnceLock<Vec<ExtraLang>> = OnceLock::new();
     R.get_or_init(|| {
-        let Some(dir) = lang_dir() else {
+        let Ok(dir) = lang_dir() else {
             return Vec::new();
         };
         let Ok(rd) = std::fs::read_dir(&dir) else {

@@ -5,6 +5,7 @@
 //! files that produced at least one hit.
 
 pub mod defs;
+pub mod env;
 pub mod extra;
 pub mod lexer;
 pub mod sym;

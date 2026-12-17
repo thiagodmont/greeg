@@ -96,10 +96,8 @@ fn inputs(root: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
             v.push(git.join(common.trim()).join("info/exclude"));
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|x| !x.is_empty())
-        .map(PathBuf::from)
+    let home = greeg_lang::env::path_var("HOME");
+    let xdg = greeg_lang::env::path_var("XDG_CONFIG_HOME")
         .or_else(|| home.as_ref().map(|h| h.join(".config")));
     let mut configs = Vec::new();
     if let Some(h) = &home {
