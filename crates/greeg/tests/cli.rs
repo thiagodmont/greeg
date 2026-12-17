@@ -6570,6 +6570,39 @@ fn an_empty_home_writes_no_state_into_the_tree() {
 }
 
 #[test]
+fn an_empty_home_answers_def_from_a_scan_without_writing_into_the_tree() {
+    let f = empty_fixture();
+    w(&f.root.join("a.rs"), "pub fn hello() {}\n");
+    let before = tree_listing(&f.root);
+    let o = f
+        .bare("")
+        .args(["def", "hello", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.rs"), "{o:?}");
+    assert_eq!(tree_listing(&f.root), before);
+}
+
+#[test]
+fn an_empty_home_answers_outline_from_a_scan() {
+    let f = empty_fixture();
+    w(&f.root.join("a.rs"), "pub fn hello() {}\n");
+    let o = f
+        .bare("")
+        .args(["outline", "a.rs", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("hello"),
+        "{o:?}"
+    );
+}
+
+#[test]
 fn explain_names_the_missing_cache_directory() {
     let f = empty_fixture();
     w(&f.root.join("a.txt"), "needle\n");

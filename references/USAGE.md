@@ -418,7 +418,9 @@ An empty value counts as unset for every path variable (`HOME`,
 `GREEG_INDEX_DIR`, `GREEG_LANG_DIR` and `GREEG_STATS_DIR`). `GREEG_LANG_DIR`
 must be an absolute path; greeg refuses a relative one. Without a usable home
 directory greeg reads no config, loads no extra language and writes no
-statistics, session or index: it scans.
+statistics, session or index. Searches and the symbol verbs scan instead.
+`find` and `map` need the index, so they fail with `no cache directory: HOME
+is unset or empty` unless `--index-dir` or `GREEG_INDEX_DIR` names a directory.
 
 `GREEG_INDEX_DIR` holds one repository's index. Two repositories that share
 it still get correct answers, but each rebuilds the index over the other's
