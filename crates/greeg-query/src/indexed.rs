@@ -190,10 +190,18 @@ fn index_args(root: &Path, dir: &Path, what: Queued) -> Vec<std::ffi::OsString> 
     args
 }
 
+/// Is the work `what` already running? A held `BUILDING` marker covers every
+/// kind (a running full build makes a refresh pointless). A held `REFRESHING`
+/// one covers a plain refresh, and a stat refresh only while another stat
+/// refresh holds the `STAT_WAITING` marker: otherwise it is spawned anyway,
+/// and waits for the marker, because the running refresher may use the event
+/// check, which misses the file the stat pass is for.
+fn already_running(what: Queued, building: bool, refreshing: bool, stat_waiting: bool) -> bool {
+    building || refreshing && (what == Queued::Refresh || stat_waiting)
+}
+
 /// Spawn `greeg index --root ROOT [--refresh [--stat-pass]]` detached, unless
-/// the same work is already running: a held `BUILDING` marker, or for a
-/// refresh a held `REFRESHING` one (a running full build also makes a refresh
-/// pointless).
+/// the same work is already running (`already_running`).
 fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     use greeg_index::lock::{Work, marker_held};
     if !persist::allowed() {
@@ -201,7 +209,13 @@ fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     }
     let refresh = matches!(what, Queued::Refresh | Queued::StatRefresh);
     let _ = greeg_index::create_private_dir(dir);
-    if marker_held(dir, Work::Build) || refresh && marker_held(dir, Work::Refresh) {
+    let refreshing = refresh && marker_held(dir, Work::Refresh);
+    if already_running(
+        what,
+        marker_held(dir, Work::Build),
+        refreshing,
+        refreshing && what == Queued::StatRefresh && marker_held(dir, Work::StatWait),
+    ) {
         return;
     }
     // a build that failed is not started again on every query
@@ -232,16 +246,47 @@ fn spawn_build_now(root: &Path, dir: &Path, what: Queued) {
     let _ = cmd.spawn();
 }
 
+/// How long a detached stat refresh waits for another refresher's marker.
+const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often it tries the marker again.
+const MARKER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The detached step of an answer-first query (`greeg index --refresh`): run
 /// the freshness check and publish the delta, or queue a full
 /// build when the change set is past the inline threshold. With `stat_pass`
 /// the check is the stat pass, whatever the index would pick. One refresher at
-/// a time per index: the one that holds the `REFRESHING` marker.
+/// a time per index: the one that holds the `REFRESHING` marker. A stat pass
+/// waits up to `MARKER_WAIT` for it, since nothing else will run it, holding
+/// the `STAT_WAITING` marker so only one waits per index; a plain refresh
+/// returns at once, the running refresher covers it.
 pub fn refresh_now(root: &Path, dir: &Path, threads: usize, stat_pass: bool) -> Result<()> {
-    let Some(_marker) = greeg_index::lock::take_marker(dir, greeg_index::lock::Work::Refresh)?
-    else {
+    use greeg_index::lock::{Work, marker_held, take_marker};
+    // a stat pass that sees the marker held claims the slot at once, so the
+    // queries that spawned it see the slot taken as early as possible
+    if !(stat_pass && marker_held(dir, Work::Refresh))
+        && let Some(_marker) = take_marker(dir, Work::Refresh)?
+    {
+        return refresh_inner(root, dir, threads, stat_pass);
+    }
+    if !stat_pass {
+        return Ok(());
+    }
+    let Some(waiting) = take_marker(dir, Work::StatWait)? else {
         return Ok(());
     };
+    let deadline = Instant::now() + MARKER_WAIT;
+    let _marker = loop {
+        if Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(MARKER_POLL);
+        if let Some(m) = take_marker(dir, Work::Refresh)? {
+            break m;
+        }
+    };
+    // the next stat refresh may queue while this one runs its pass
+    drop(waiting);
     refresh_inner(root, dir, threads, stat_pass)
 }
 
@@ -1628,6 +1673,182 @@ mod tests {
         // the queued refresh must not leak into other tests as a real spawn
         let _ = PENDING_BUILD.lock().unwrap().take();
         drop(f);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A held `REFRESHING` marker skips a plain refresh only; `BUILDING` skips both.
+    #[test]
+    fn only_a_plain_refresh_is_skipped_while_refreshing() {
+        use Queued::*;
+        assert!(!already_running(StatRefresh, false, true, false));
+        assert!(already_running(Refresh, false, true, false));
+        assert!(already_running(Refresh, true, false, false));
+        assert!(already_running(StatRefresh, true, false, false));
+        assert!(!already_running(StatRefresh, false, false, false));
+        // one stat refresh waits per index
+        assert!(already_running(StatRefresh, false, true, true));
+    }
+
+    /// An index of `root` whose `src/log.txt` then changed in size with its
+    /// modification time put back: only the stat pass publishes it.
+    fn stat_only_change(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use greeg_index::build::{BuildOpts, build};
+        let base = std::env::temp_dir().join(format!("greeg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let log = root.join("src/log.txt");
+        fs::write(&log, "start\n").unwrap();
+        for i in 0..60 {
+            fs::write(root.join(format!("src/f{i}.txt")), "hay\n").unwrap();
+        }
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        let saved = base.join("saved");
+        fs::write(&saved, "").unwrap();
+        let touch = |from: &Path, to: &Path| {
+            let st = std::process::Command::new("touch")
+                .arg("-r")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        touch(&log, &saved);
+        fs::write(&log, "start\nmore text\n").unwrap();
+        touch(&saved, &log);
+        (base, root, dir)
+    }
+
+    /// Wait, a few seconds at most, until a stat refresh holds `STAT_WAITING`.
+    fn until_stat_waiting(dir: &Path) {
+        use greeg_index::lock::{Work, marker_held};
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !marker_held(dir, Work::StatWait) {
+            assert!(Instant::now() < deadline, "no stat refresh waits");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// While one stat refresh waits for `REFRESHING`, a second returns at
+    /// once; the first publishes once the marker is free and lets its slot go.
+    #[test]
+    fn a_second_stat_refresh_returns_while_one_waits() {
+        use greeg_index::lock::{Work, marker_held, take_marker};
+        let (base, root, dir) = stat_only_change("stat-wait-one");
+        let deltas = read_manifest(&dir).unwrap().deltas;
+        let marker = take_marker(&dir, Work::Refresh).unwrap().expect("marker");
+        let (r, d) = (root.clone(), dir.clone());
+        let waiter = std::thread::spawn(move || refresh_now(&r, &d, 1, true));
+        until_stat_waiting(&dir);
+
+        let started = Instant::now();
+        refresh_now(&root, &dir, 1, true).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas);
+
+        drop(marker);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas + 1);
+        assert!(!marker_held(&dir, Work::StatWait));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A stat refresh that never waited leaves the waiting slot to its holder.
+    #[test]
+    fn a_stat_refresh_that_never_waited_keeps_its_hands_off_the_slot() {
+        use greeg_index::lock::{Work, marker_held, take_marker};
+        let (base, root, dir) = stat_only_change("stat-wait-other");
+        let deltas = read_manifest(&dir).unwrap().deltas;
+        let waiting = take_marker(&dir, Work::StatWait).unwrap().expect("slot");
+        refresh_now(&root, &dir, 1, true).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas + 1);
+        assert!(marker_held(&dir, Work::StatWait));
+        assert!(dir.join(Work::StatWait.name()).exists());
+        drop(waiting);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A waiter whose try at `REFRESHING` fails lets the slot go as it returns.
+    #[test]
+    fn a_stat_refresh_that_fails_while_waiting_frees_the_slot() {
+        use greeg_index::lock::{Work, marker_held, take_marker};
+        let (base, root, dir) = stat_only_change("stat-wait-error");
+        let marker = take_marker(&dir, Work::Refresh).unwrap().expect("marker");
+        let (r, d) = (root.clone(), dir.clone());
+        let waiter = std::thread::spawn(move || refresh_now(&r, &d, 1, true));
+        until_stat_waiting(&dir);
+
+        // a link in its place makes the next try an error
+        let elsewhere = base.join("elsewhere");
+        fs::write(&elsewhere, "").unwrap();
+        let link = dir.join("REFRESHING.link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        fs::rename(&link, dir.join(Work::Refresh.name())).unwrap();
+
+        assert!(waiter.join().unwrap().is_err());
+        assert!(!marker_held(&dir, Work::StatWait));
+        drop(marker);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A stat pass waits for a held `REFRESHING` marker and then publishes;
+    /// a plain refresh returns at once and leaves the index alone.
+    #[test]
+    fn a_stat_refresh_waits_for_the_refreshing_marker() {
+        use greeg_index::build::{BuildOpts, build};
+        use greeg_index::lock::{Work, take_marker};
+        let base = std::env::temp_dir().join(format!("greeg-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("tree");
+        let dir = greeg_index::format_dir(&base.join("index"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let log = root.join("src/log.txt");
+        fs::write(&log, "start\n").unwrap();
+        for i in 0..60 {
+            fs::write(root.join(format!("src/f{i}.txt")), "hay\n").unwrap();
+        }
+        let opts = BuildOpts {
+            reader_threads: 1,
+            quiet: true,
+            ..Default::default()
+        };
+        build(&root, &dir, &opts).unwrap();
+        // size and change time move, the modification time is put back
+        let saved = base.join("saved");
+        fs::write(&saved, "").unwrap();
+        let touch = |from: &Path, to: &Path| {
+            let st = std::process::Command::new("touch")
+                .arg("-r")
+                .arg(from)
+                .arg(to)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        touch(&log, &saved);
+        fs::write(&log, "start\nmore text\n").unwrap();
+        touch(&saved, &log);
+
+        let deltas = read_manifest(&dir).unwrap().deltas;
+        let marker = take_marker(&dir, Work::Refresh).unwrap().expect("marker");
+        refresh_now(&root, &dir, 1, false).unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas);
+
+        let (r, d) = (root.clone(), dir.clone());
+        let waiter = std::thread::spawn(move || refresh_now(&r, &d, 1, true));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(marker);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(read_manifest(&dir).unwrap().deltas, deltas + 1);
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -620,9 +620,10 @@ to keep it there.
   yet. The manifest is verified as of when its check or build began reading
   the tree, not when it was published, so a change made while either ran is
   found by the next check. Only `--fresh none` answers without a check.
-* **Files held open (macOS)**: macOS posts the content-modified event when a
-  file is closed, not when it is written, so the FSEvents check does not see
-  text a process writes to a file it keeps open. Three bounds limit that:
+* **Files held open (macOS)**: macOS may post the content-modified event only
+  when a file is closed, not when it is written, so the FSEvents check may not
+  see text a process writes to a file it keeps open. In the freshness-checked
+  modes (not `--fresh none`, which runs no check) three bounds limit that:
   a file named on the command line is stat'd before the index answers (when
   only that stat finds it changed, the detached step after the answer is
   `greeg index --refresh --stat-pass`, which runs the stat pass and publishes
@@ -634,7 +635,7 @@ to keep it there.
   `stat_pass_unix_ms`; a manifest without it counts as never). `--explain`
   shows the age of that stat pass when the event check answered. What
   remains is this: text written to a file that is held open, was not named
-  and has not changed since the last rebuild is found within 60 seconds.
+  and is not yet in a delta segment is found within 60 seconds.
 
 Only "not found", a file on the way (`ENOTDIR`), a symlink on the way
 (`ELOOP`) or a path the tree cannot hold makes a known file deleted. Any

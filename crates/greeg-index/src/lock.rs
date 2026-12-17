@@ -55,6 +55,8 @@ pub fn try_writer(dir: &Path) -> Result<Option<WriterLock>> {
 pub enum Work {
     Build,
     Refresh,
+    /// The one stat refresh waiting for another refresher's marker.
+    StatWait,
 }
 
 impl Work {
@@ -62,6 +64,7 @@ impl Work {
         match self {
             Work::Build => "BUILDING",
             Work::Refresh => "REFRESHING",
+            Work::StatWait => "STAT_WAITING",
         }
     }
 
@@ -70,6 +73,8 @@ impl Work {
         match self {
             Work::Build => 600,
             Work::Refresh => 30,
+            // no older greeg writes this marker
+            Work::StatWait => 0,
         }
     }
 }
@@ -230,6 +235,23 @@ mod tests {
         assert!(take_marker(&d, Work::Refresh).unwrap().is_none());
         age(&path, 31);
         assert!(take_marker(&d, Work::Refresh).unwrap().is_some());
+        let _ = fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn the_stat_waiting_marker_is_held_by_one_process_until_dropped() {
+        let d = dir("stat-wait");
+        let path = d.join("STAT_WAITING");
+        let m = take_marker(&d, Work::StatWait).unwrap().expect("free");
+        assert!(marker_held(&d, Work::StatWait));
+        assert!(take_marker(&d, Work::StatWait).unwrap().is_none());
+        drop(m);
+        assert!(!marker_held(&d, Work::StatWait));
+        assert!(!path.exists());
+        // an empty file nobody locks is free, whatever its age
+        fs::write(&path, "").unwrap();
+        assert!(!marker_held(&d, Work::StatWait));
+        assert!(take_marker(&d, Work::StatWait).unwrap().is_some());
         let _ = fs::remove_dir_all(d.parent().unwrap());
     }
 
