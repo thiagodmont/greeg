@@ -1390,7 +1390,17 @@ pub fn apply(idx: &Index, root: &Path, ch: &Changes) -> Result<usize> {
     // extraction runs outside the lock; only the publish is serialized
     // the check listed the directories after it began
     let listed_ns = ch.checked_ms as i64 * 1_000_000;
-    let body = build_delta(idx, root, first_id, &files, &prev, &dirs, listed_ns, &tomb)?;
+    let body = build_delta(
+        idx,
+        root,
+        first_id,
+        &files,
+        &prev,
+        &dirs,
+        &ch.gone_dirs,
+        listed_ns,
+        &tomb,
+    )?;
     // a delta built from bytes that failed their check is not published
     if idx.corrupt() {
         return Ok(0);
@@ -1790,6 +1800,10 @@ mod tests {
             assert!(!ch.added.iter().any(|f| below(&f.rel)), "{lookup:?}");
             assert!(!ch.added_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
             assert!(!ch.touched_dirs.iter().any(|d| below(&d.rel)), "{lookup:?}");
+            let mut away = ch.gone_dirs.clone();
+            away.sort_unstable();
+            assert_eq!(away, [b"pkg".to_vec(), b"pkg/deep".to_vec()], "{lookup:?}");
+            assert!(!ch.is_empty(), "{lookup:?}");
         }
         let _ = fs::remove_dir_all(&base);
     }
