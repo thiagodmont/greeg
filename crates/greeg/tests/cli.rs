@@ -5232,6 +5232,234 @@ fn a_failed_background_build_is_recorded_and_not_respawned_per_query() {
     );
 }
 
+/// Sets a directory's mode, and puts back 0755 when dropped so the fixture
+/// can be removed whatever the test did.
+struct Mode(Vec<PathBuf>);
+
+impl Mode {
+    fn set(dirs: Vec<PathBuf>, mode: u32) -> Mode {
+        use std::os::unix::fs::PermissionsExt;
+        for d in &dirs {
+            fs::set_permissions(d, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        Mode(dirs)
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for d in &self.0 {
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// 200 files, an index of them with nothing deferred, then one more
+/// definition (`ro_token`) the index lacks.
+fn indexed_with_an_edit() -> (Fixture, PathBuf) {
+    let f = fixture();
+    for i in 0..200 {
+        w(
+            &f.root.join(format!("many/f{i}.rs")),
+            &format!("pub fn many_{i}() -> u32 {{\n    {i}\n}}\n"),
+        );
+    }
+    f.indexed();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !f.err(&["many_1", "--explain"]).contains("0 deferred") {
+        assert!(std::time::Instant::now() < deadline, "never settled");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let edited = f.root.join("many/f1.rs");
+    let mut body = fs::read_to_string(&edited).unwrap();
+    body.push_str("pub fn ro_token() {}\n");
+    fs::write(&edited, body).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let layout = greeg_index::format_dir(&f.index);
+    (f, layout)
+}
+
+/// With the index directory unwritable, a verb answers from a scan, once
+/// said on stderr, and the graph verbs say why they cannot answer.
+#[test]
+fn an_unwritable_index_directory_answers_from_a_scan() {
+    if is_root() {
+        return;
+    }
+    let (f, layout) = indexed_with_an_edit();
+    let _mode = Mode::set(vec![layout.clone()], 0o500);
+    let def = f.run(&["def", "ro_token"]);
+    assert_eq!(def.status.code(), Some(0), "{def:?}");
+    let out = String::from_utf8_lossy(&def.stdout);
+    assert!(out.contains("ro_token"), "{out}");
+    let err = String::from_utf8_lossy(&def.stderr);
+    assert_eq!(err.matches(layout.to_str().unwrap()).count(), 1, "{err}");
+    assert!(!err.contains("apply delta"), "{err}");
+    for args in [&["refs", "ro_token"][..], &["outline", "many/f1.rs"][..]] {
+        let o = f.run(args);
+        assert_eq!(o.status.code(), Some(0), "{args:?} {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!err.contains("apply delta"), "{args:?} {err}");
+    }
+    let map = f.run(&["map", ".", "--json"]);
+    assert_eq!(map.status.code(), Some(2), "{map:?}");
+    let last = String::from_utf8_lossy(&map.stdout)
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    let v: serde_json::Value = serde_json::from_str(&last).unwrap();
+    assert_eq!(
+        v["data"]["outcome"]["rebuilding"]["reason"], "read-only",
+        "{last}"
+    );
+}
+
+/// With only the generation directory unwritable, the stderr note and
+/// `doctor` name it, not the index directory that can be written.
+#[test]
+fn an_unwritable_generation_directory_is_the_one_reported() {
+    if is_root() {
+        return;
+    }
+    let (f, layout) = indexed_with_an_edit();
+    let current = layout.join(greeg_index::snapshot::gen_dir(
+        greeg_index::read_manifest(&layout).unwrap().epoch,
+    ));
+    let gens: Vec<PathBuf> = fs::read_dir(&layout)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with("g-"))
+        .collect();
+    assert!(gens.contains(&current), "{gens:?}");
+    let _mode = Mode::set(gens, 0o500);
+    let def = f.run(&["def", "ro_token"]);
+    assert_eq!(def.status.code(), Some(0), "{def:?}");
+    let out = String::from_utf8_lossy(&def.stdout);
+    assert!(out.contains("ro_token"), "{out}");
+    let err = String::from_utf8_lossy(&def.stderr);
+    assert_eq!(err.matches(current.to_str().unwrap()).count(), 1, "{err}");
+    assert!(!err.contains(&format!("{} (", layout.display())), "{err}");
+    let doctor = f.out(&["doctor"]);
+    assert!(doctor.contains("cannot be written"), "{doctor}");
+    assert!(doctor.contains(current.to_str().unwrap()), "{doctor}");
+    assert!(
+        !doctor.contains("the index directory can be written"),
+        "{doctor}"
+    );
+}
+
+/// The next delta's path holds a non-empty directory, so a refresh cannot
+/// publish it while both directories stay writable.
+fn block_the_next_delta(layout: &Path) {
+    let m = greeg_index::read_manifest(layout).unwrap();
+    let blocked = layout.join(m.delta(m.deltas + 1));
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("x"), "x").unwrap();
+}
+
+/// Run searches until the failed refresh is recorded; the record's JSON.
+fn wait_for_refresh_record(layout: &Path) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Ok(b) = fs::read(layout.join("REFRESH_FAILED")) {
+            return serde_json::from_slice(&b).unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "no failure recorded");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A refresh that cannot publish its delta is recorded in `REFRESH_FAILED`,
+/// told once on stderr, and the next search starts no other.
+#[test]
+fn a_failed_refresh_is_recorded_and_not_respawned_per_search() {
+    let (f, layout) = indexed_with_an_edit();
+    block_the_next_delta(&layout);
+    let first = f.run(&["ro_token"]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    wait_for_refresh_record(&layout);
+    assert!(!layout.join("BUILD_FAILED").exists());
+    let second = f.run(&["ro_token"]);
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(err.contains("background index refresh failed"), "{err}");
+    let third = f.run(&["ro_token"]);
+    let err = String::from_utf8_lossy(&third.stderr);
+    assert!(!err.contains("background index refresh failed"), "{err}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let r = wait_for_refresh_record(&layout);
+    assert_eq!(r["attempts"], 1, "{r}");
+    assert_eq!(r["refresh"], true, "{r}");
+}
+
+/// `doctor` shows a failed refresh on its own `refresh` line.
+#[test]
+fn doctor_shows_a_failed_refresh() {
+    let (f, layout) = indexed_with_an_edit();
+    block_the_next_delta(&layout);
+    let first = f.run(&["ro_token"]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    wait_for_refresh_record(&layout);
+    let out = f.out(&["doctor"]);
+    assert!(out.contains("refresh   failed 1 time(s) in a row"), "{out}");
+    assert!(!out.contains("build     failed"), "{out}");
+    let root = fs::canonicalize(&f.root).unwrap();
+    greeg_index::failure::begin(&layout, &root).unwrap();
+    greeg_index::failure::fail(&layout, &root, "boom").unwrap();
+    let both = f.out(&["doctor"]);
+    assert!(both.contains("refresh   failed 1 time(s)"), "{both}");
+    assert!(both.contains("build     failed 1 time(s)"), "{both}");
+}
+
+/// A generation directory that cannot be written starts no refresh: none
+/// could publish, so none is spawned to fail and be recorded.
+#[test]
+fn an_unwritable_generation_directory_starts_no_refresh() {
+    if is_root() {
+        return;
+    }
+    let (f, layout) = indexed_with_an_edit();
+    let gens: Vec<PathBuf> = fs::read_dir(&layout)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with("g-"))
+        .collect();
+    assert!(!gens.is_empty());
+    let _mode = Mode::set(gens, 0o500);
+    let first = f.run(&["ro_token"]);
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!layout.join("REFRESH_FAILED").exists());
+    assert!(!greeg_index::lock::marker_held(
+        &layout,
+        greeg_index::lock::Work::Refresh
+    ));
+}
+
+/// `doctor` says whether the index directory can be written.
+#[test]
+fn doctor_says_when_the_index_directory_cannot_be_written() {
+    if is_root() {
+        return;
+    }
+    let f = fixture();
+    f.indexed();
+    let layout = greeg_index::format_dir(&f.index);
+    assert!(!f.out(&["doctor"]).contains("cannot be written"));
+    let _mode = Mode::set(vec![layout.clone()], 0o500);
+    let out = f.out(&["doctor"]);
+    assert!(out.contains("cannot be written"), "{out}");
+    assert!(out.contains(layout.to_str().unwrap()), "{out}");
+}
+
 /// An index whose phase 2 never ran (its builder died between the two
 /// publications) is finished by the next query, not left at phase 1; one
 /// built with `--phase1` is left as asked.

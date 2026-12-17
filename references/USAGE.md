@@ -279,6 +279,16 @@ failure, doubling up to an hour. Searches and the verbs that can scan answer
 from a scan meanwhile; `map` and `find`, which need the index, exit 2.
 `greeg doctor` shows the error; `greeg index` builds at once.
 
+When the index directory or its current generation directory (`g-<epoch>`) is
+read-only, the verbs that publish changed files inline (`def`, `refs`,
+`outline`, `show`) answer them from a scan. They say so once on stderr, naming
+whichever directory refuses writes and the OS error. A search answers changed
+files from disk without that line. `map` and `find` exit 2
+(`reason: read-only`). No background refresh starts in a directory that cannot
+be written. A refresh that fails where its failure can be recorded backs off
+the same way a build does, and `greeg doctor` shows it and names the index
+directory or generation directory that cannot be written.
+
 ## Session memory
 
 Session memory is separate from opt-in statistics. Agent searches remember recently
