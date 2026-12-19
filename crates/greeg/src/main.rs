@@ -556,7 +556,7 @@ enum Cmd {
     },
     /// Print the man page (roff) to stdout
     Man,
-    /// Agent integrations: `greeg hook claude` / `greeg hook codex` install the rg→greeg hook and the skill file
+    /// Agent integrations: `greeg hook claude` / `greeg hook codex` / `greeg hook omp` install the rg→greeg hook and the skill file
     Hook {
         #[command(subcommand)]
         which: HookCmd,
@@ -665,6 +665,18 @@ enum HookCmd {
         /// Print what would change without writing
         #[arg(long = "dry-run")]
         dry_run: bool,
+    },
+    /// omp (Oh My Pi): an extension in omp's agent directory that rewrites supported simple `rg` shell calls to `greeg`, and skills/greeg/SKILL.md next to it. The directory is $PI_CODING_AGENT_DIR when set, else ~/.omp/agent (or $HOME/$PI_CONFIG_DIR/agent), and profiles/<name>/agent under that root when OMP_PROFILE or PI_PROFILE names a profile
+    Omp {
+        /// Remove the extension and the skill file
+        #[arg(long)]
+        uninstall: bool,
+        /// Print what would change without writing
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Leave omp's `grep` tool as it is; install only the shell rewrite and the skill file
+        #[arg(long = "no-grep-tool")]
+        no_grep_tool: bool,
     },
     /// Show what the hook does with a Bash COMMAND: the greeg command it would run (exit 0), or `declined: REASON` (exit 1)
     Explain {
@@ -1257,6 +1269,14 @@ fn run() -> Result<()> {
                 which: HookCmd::Codex { uninstall, dry_run },
             } => hook::install_codex(uninstall, dry_run),
             Cmd::Hook {
+                which:
+                    HookCmd::Omp {
+                        uninstall,
+                        dry_run,
+                        no_grep_tool,
+                    },
+            } => hook::install_omp(uninstall, dry_run, !no_grep_tool),
+            Cmd::Hook {
                 which: HookCmd::Explain { command, agent },
             } => {
                 if !hook::explain(&command, agent)? {
@@ -1519,6 +1539,9 @@ fn writes(cmd: &Cmd) -> Option<&'static str> {
         Cmd::Hook {
             which: HookCmd::Codex { dry_run: false, .. },
         } => Some("hook codex"),
+        Cmd::Hook {
+            which: HookCmd::Omp { dry_run: false, .. },
+        } => Some("hook omp"),
         Cmd::Stats {
             which: Some(which), ..
         } => match which {

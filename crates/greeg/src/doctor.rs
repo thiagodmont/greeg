@@ -353,6 +353,33 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
+    match crate::hook::omp_extension_state() {
+        Ok(None) => {}
+        Ok(Some(state)) => {
+            use crate::hook::ExtensionState;
+            let state = match state {
+                ExtensionState::Current => "current",
+                ExtensionState::Outdated => "outdated",
+                ExtensionState::Edited => "edited (left as it is)",
+                ExtensionState::Foreign => "foreign (left as it is)",
+                ExtensionState::Missing => "none",
+            };
+            writeln!(w, "extension omp {state}")?;
+            if state == "outdated" {
+                advice.push(
+                    "the omp extension is from another greeg version: run `greeg hook omp` to update it"
+                        .into(),
+                );
+            }
+            if state.starts_with("foreign") {
+                advice.push(
+                    "the omp extension was not written by greeg, so `greeg hook omp` leaves it alone: move it aside to install greeg's"
+                        .into(),
+                );
+            }
+        }
+        Err(e) => writeln!(w, "extension omp unreadable ({e})")?,
+    }
     if let Some(m) = &manifest
         && m.files == 0
     {

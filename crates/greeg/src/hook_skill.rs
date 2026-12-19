@@ -10,6 +10,7 @@ fn managed_text(body: &str, agent: Agent) -> String {
     let name = match agent {
         Agent::Claude => "claude",
         Agent::Codex => "codex",
+        Agent::Omp => "omp",
     };
     let digest = blake3::hash(body.as_bytes());
     format!(
