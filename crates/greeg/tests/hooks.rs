@@ -46,6 +46,10 @@ impl Fixture {
             .env("GREEG_STATS", "0")
             .env_remove("GREEG_SESSION")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_CONFIG_DIR")
+            .env_remove("PI_PROFILE")
+            .env_remove("OMP_PROFILE")
             .env_remove("RIPGREP_CONFIG_PATH");
         c
     }
@@ -131,7 +135,7 @@ fn fixture_allocation_preserves_existing_directories() {
 #[test]
 fn declined_commands_emit_no_reply_or_stats() {
     let f = Fixture::new();
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "omp"] {
         for command in [
             "grep -rlv needle .",
             "grep needle file.rs",
@@ -183,7 +187,7 @@ fn hook_failures_never_block_the_command() {
         (child.wait().unwrap(), stdout)
     };
     let tree = f.0.join("tree");
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "omp"] {
         let mut invalid = br#"{"tool_name":"Bash","tool_input":{"command":"rg "#.to_vec();
         invalid.extend(b"\xff\"}}");
         let (status, stdout) = run(agent, &invalid, true);
@@ -1501,6 +1505,8 @@ fn host_payloads_get_replies_their_host_accepts() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let agent = if name.starts_with("codex") {
             "codex"
+        } else if name.starts_with("omp") {
+            "omp"
         } else {
             "claude"
         };
@@ -1666,4 +1672,549 @@ fn rewritten_lists_exit_2_as_rg_and_grep_do_when_paths_are_unreadable() {
             assert_eq!(lines(&greeg.stdout), lines(&real.stdout), "{command} {i}");
         }
     }
+}
+
+// ---- omp ----
+
+fn omp_home(f: &Fixture) -> PathBuf {
+    f.0.join("home/.omp/agent")
+}
+
+fn omp_install(f: &Fixture, args: &[&str]) -> Output {
+    f.command(BIN)
+        .args(["hook", "omp"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn said(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// omp approves a rewrite itself, as Claude Code does: the same reply shape,
+/// a list rewritten even when it holds another command, and no reply when
+/// greeg declines.
+#[test]
+fn omp_hook_answers_as_claude_code_does() {
+    let f = Fixture::new();
+    let rewritten = f.rewrite("omp", "rg -n needle");
+    assert!(rewritten.starts_with("greeg "), "{rewritten}");
+    let list = f.rewrite("omp", "rg -n needle; echo done");
+    assert!(
+        list.starts_with("greeg ") && list.ends_with("; echo done"),
+        "{list}"
+    );
+    for command in [
+        "rg needle | sort",
+        "rg needle | xargs rm",
+        "rg --json needle",
+        "grep needle file.rs",
+    ] {
+        let out = f.hook("omp", command, false);
+        assert!(
+            out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+            "{command}: {out:?}"
+        );
+    }
+    let out = f.hook("omp", "rg needle", true);
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(!f.0.join("tree/sentinel").exists());
+}
+
+#[test]
+fn omp_install_writes_the_extension_and_the_skill() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let home = omp_home(&f);
+    let (ep, kp) = (
+        home.join("extensions/greeg.ts"),
+        home.join("skills/greeg/SKILL.md"),
+    );
+    let out = omp_install(&f, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let extension = fs::read_to_string(&ep).unwrap();
+    assert!(
+        extension.starts_with("// Rewrites plain `rg` and `grep -r` shell calls to `greeg`"),
+        "{extension}"
+    );
+    assert!(extension.contains(r#"run("greeg", ["hook", "run", "--agent", "omp"]"#));
+    assert!(extension.contains(r#"pi.on("tool_call""#));
+    assert!(extension.contains("\n// greeg-managed-extension:v1 agent=omp blake3="));
+    let skill = fs::read_to_string(&kp).unwrap();
+    assert!(skill.starts_with("---\nname: greeg\n"), "{skill}");
+    assert!(skill.contains("greeg hook run --agent omp"));
+    assert!(skill.contains("\n<!-- greeg-managed-skill:v1 agent=omp blake3="));
+    for path in [&ep, &kp] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let report = said(&out);
+    assert!(report.contains("managed extension written"), "{out:?}");
+    assert!(report.contains("managed skill written"), "{out:?}");
+    assert!(report.contains("start a new omp session"), "{out:?}");
+    assert!(report.contains(&home.display().to_string()), "{out:?}");
+}
+
+#[test]
+fn omp_install_honours_the_agent_directory_variable() {
+    let f = Fixture::new();
+    let agent_dir = f.0.join("elsewhere/agent");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CODING_AGENT_DIR", &agent_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(agent_dir.join("extensions/greeg.ts").is_file());
+    assert!(agent_dir.join("skills/greeg/SKILL.md").is_file());
+    assert!(!omp_home(&f).exists());
+    // empty means unset
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CODING_AGENT_DIR", "")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+}
+
+/// omp keeps its agent directory under `$HOME/$PI_CONFIG_DIR`, `.omp` by
+/// default, and a profile wins over `PI_CODING_AGENT_DIR`; the install resolves
+/// it the same way, or omp would never load the file.
+#[test]
+fn omp_install_resolves_the_agent_directory_as_omp_does() {
+    let f = Fixture::new();
+    let home = f.0.join("home");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", ".elsewhere")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(home.join(".elsewhere/agent/extensions/greeg.ts").is_file());
+    assert!(
+        home.join(".elsewhere/agent/skills/greeg/SKILL.md")
+            .is_file()
+    );
+    assert!(!omp_home(&f).exists());
+
+    let agent_dir = f.0.join("elsewhere/agent");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_PROFILE", "work")
+        .env("PI_CODING_AGENT_DIR", &agent_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        home.join(".omp/profiles/work/agent/extensions/greeg.ts")
+            .is_file()
+    );
+    assert!(!agent_dir.exists());
+
+    // `default` is no profile, and an empty variable is unset
+    for profile in ["default", " "] {
+        let out = f
+            .command(BIN)
+            .args(["hook", "omp"])
+            .env("PI_PROFILE", profile)
+            .env("PI_CONFIG_DIR", "")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+
+    // omp reads OMP_PROFILE first, even when it is empty
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp", "--dry-run"])
+        .env("OMP_PROFILE", "home")
+        .env("PI_PROFILE", "work")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("profiles/home/agent/extensions/greeg.ts"),
+        "{said}"
+    );
+    assert!(!said.contains("profiles/work"), "{said}");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("OMP_PROFILE", "")
+        .env("PI_PROFILE", "night")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+    assert!(!home.join(".omp/profiles/night").exists(), "{out:?}");
+
+    // an absolute PI_CONFIG_DIR lands under $HOME, as omp joins it
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", "/elsewhere/omp")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        home.join("elsewhere/omp/agent/extensions/greeg.ts")
+            .is_file(),
+        "{out:?}"
+    );
+
+    // `..` is dropped lexically, as omp's path.join does, even behind a file
+    fs::write(home.join("blocked"), "not a directory").unwrap();
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("PI_CONFIG_DIR", "blocked/../.omp")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(omp_home(&f).join("extensions/greeg.ts").is_file());
+
+    // an explicit agent directory needs no HOME
+    let agent_dir = f.0.join("no-home/agent");
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env_remove("HOME")
+        .env("PI_CODING_AGENT_DIR", &agent_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(agent_dir.join("extensions/greeg.ts").is_file());
+
+    // a profile is a name, not a path
+    let out = f
+        .command(BIN)
+        .args(["hook", "omp"])
+        .env("OMP_PROFILE", "../elsewhere")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid omp profile"), "{stderr}");
+}
+
+#[test]
+fn omp_reinstall_dry_run_and_uninstall() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let home = omp_home(&f);
+    let (ep, kp) = (
+        home.join("extensions/greeg.ts"),
+        home.join("skills/greeg/SKILL.md"),
+    );
+    // a dry run on a bare home writes nothing
+    let out = omp_install(&f, &["--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said(&out).contains("would write the managed greeg extension"),
+        "{out:?}"
+    );
+    assert!(
+        said(&out).contains("would write the managed greeg skill"),
+        "{out:?}"
+    );
+    assert!(!home.exists());
+
+    omp_install(&f, &[]);
+    let installed = (
+        fs::read_to_string(&ep).unwrap(),
+        fs::read_to_string(&kp).unwrap(),
+    );
+    let inodes = (
+        fs::metadata(&ep).unwrap().ino(),
+        fs::metadata(&kp).unwrap().ino(),
+    );
+    let out = omp_install(&f, &[]);
+    assert!(said(&out).contains("extension already current"), "{out:?}");
+    assert!(said(&out).contains("skill already current"), "{out:?}");
+    assert_eq!(
+        (
+            fs::metadata(&ep).unwrap().ino(),
+            fs::metadata(&kp).unwrap().ino()
+        ),
+        inodes
+    );
+
+    // an install dry run on a current install has nothing to do and says so
+    let out = omp_install(&f, &["--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said(&out).contains("extension already current"), "{out:?}");
+    assert!(said(&out).contains("skill already current"), "{out:?}");
+
+    let out = omp_install(&f, &["--uninstall", "--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said(&out).contains("would remove the unmodified greeg extension"),
+        "{out:?}"
+    );
+    assert!(
+        said(&out).contains("would remove the unmodified greeg skill"),
+        "{out:?}"
+    );
+    assert_eq!(
+        (
+            fs::read_to_string(&ep).unwrap(),
+            fs::read_to_string(&kp).unwrap()
+        ),
+        installed
+    );
+
+    // a neighbour that is not greeg's stays
+    let other = ep.parent().unwrap().join("other.ts");
+    fs::write(&other, "export default () => {};\n").unwrap();
+    let out = omp_install(&f, &["--uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        said(&out).contains("unmodified extension removed"),
+        "{out:?}"
+    );
+    assert!(said(&out).contains("unmodified skill removed"), "{out:?}");
+    assert!(!ep.exists() && !kp.exists());
+    assert_eq!(
+        fs::read_to_string(&other).unwrap(),
+        "export default () => {};\n"
+    );
+
+    let out = omp_install(&f, &["--uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said(&out).contains("no greeg extension present"), "{out:?}");
+    assert!(said(&out).contains("no greeg skill present"), "{out:?}");
+}
+
+#[test]
+fn omp_install_never_replaces_a_foreign_extension() {
+    let f = Fixture::new();
+    let (ep, kp) = (
+        omp_home(&f).join("extensions/greeg.ts"),
+        omp_home(&f).join("skills/greeg/SKILL.md"),
+    );
+    fs::create_dir_all(ep.parent().unwrap()).unwrap();
+    let foreign = "export default function (pi) {\n  pi.on(\"tool_call\", async () => {});\n}\n";
+    fs::write(&ep, foreign).unwrap();
+    for args in [&[][..], &["--dry-run"][..]] {
+        let out = omp_install(&f, args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("was not written by greeg"),
+            "{out:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&ep).unwrap(), foreign);
+    assert!(!kp.parent().unwrap().exists());
+    // uninstall leaves it alone and says so
+    let out = omp_install(&f, &["--uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said(&out).contains("extension preserved"), "{out:?}");
+    assert_eq!(fs::read_to_string(&ep).unwrap(), foreign);
+}
+
+#[test]
+fn omp_preserves_an_edited_extension_and_skill() {
+    let f = Fixture::new();
+    let (ep, kp) = (
+        omp_home(&f).join("extensions/greeg.ts"),
+        omp_home(&f).join("skills/greeg/SKILL.md"),
+    );
+    omp_install(&f, &[]);
+    let edited = (
+        format!("// mine now\n{}", fs::read_to_string(&ep).unwrap()),
+        format!("{}\nMy own note.\n", fs::read_to_string(&kp).unwrap()),
+    );
+    fs::write(&ep, &edited.0).unwrap();
+    fs::write(&kp, &edited.1).unwrap();
+    for args in [&[][..], &["--uninstall"][..]] {
+        let out = omp_install(&f, args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(said(&out).contains("extension preserved"), "{out:?}");
+        assert!(said(&out).contains("skill preserved"), "{out:?}");
+    }
+    assert_eq!(
+        (
+            fs::read_to_string(&ep).unwrap(),
+            fs::read_to_string(&kp).unwrap()
+        ),
+        edited
+    );
+}
+
+#[test]
+fn omp_reinstall_updates_an_older_managed_extension() {
+    let f = Fixture::new();
+    let ep = omp_home(&f).join("extensions/greeg.ts");
+    omp_install(&f, &[]);
+    let current = fs::read_to_string(&ep).unwrap();
+    // what another greeg version wrote, marker and all
+    let older = format!(
+        "// an older release\n\n// greeg-managed-extension:v1 agent=omp blake3={}\n",
+        blake3::hash(b"// an older release\n").to_hex()
+    );
+    fs::write(&ep, &older).unwrap();
+    let out = omp_install(&f, &[]);
+    assert!(said(&out).contains("managed extension written"), "{out:?}");
+    assert_eq!(fs::read_to_string(&ep).unwrap(), current);
+    fs::write(&ep, &older).unwrap();
+    let out = omp_install(&f, &["--uninstall"]);
+    assert!(
+        said(&out).contains("unmodified extension removed"),
+        "{out:?}"
+    );
+    assert!(!ep.exists());
+}
+
+#[test]
+fn omp_files_are_private_whatever_the_umask() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    for mask in [0, 0o777] {
+        let f = Fixture::new();
+        let home = omp_home(&f);
+        let (ep, kp) = (
+            home.join("extensions/greeg.ts"),
+            home.join("skills/greeg/SKILL.md"),
+        );
+        let mut command = f.command(BIN);
+        command.args(["hook", "omp"]);
+        // SAFETY: umask runs only in the forked child, before exec.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "mask {mask:o}: {out:?}");
+        for path in [
+            &ep,
+            &kp,
+            &ep.parent().unwrap().join(".greeg-greeg.ts.lock"),
+            &kp.parent().unwrap().join(".greeg-SKILL.md.lock"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().mode() & 0o777,
+                0o600,
+                "mask {mask:o}: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn omp_symlinked_files_are_refused_before_anything_changes() {
+    let f = Fixture::new();
+    let home = omp_home(&f);
+    let (ep, kp) = (
+        home.join("extensions/greeg.ts"),
+        home.join("skills/greeg/SKILL.md"),
+    );
+    fs::create_dir_all(ep.parent().unwrap()).unwrap();
+    fs::create_dir_all(kp.parent().unwrap()).unwrap();
+    let target = f.0.join("user-notes");
+    fs::write(&target, "keep").unwrap();
+    for link in [&ep, &kp] {
+        std::os::unix::fs::symlink(&target, link).unwrap();
+        for args in [&[][..], &["--uninstall"][..], &["--dry-run"][..]] {
+            let out = omp_install(&f, args);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{} {args:?}: {out:?}",
+                link.display()
+            );
+        }
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        fs::remove_file(link).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+    assert!(!ep.exists() && !kp.exists());
+}
+
+#[test]
+fn omp_failed_skill_write_reports_the_applied_extension() {
+    // A skills/greeg that is a dangling symlink reads as "no skill" but cannot
+    // be written into, whoever runs the test (root included).
+    let f = Fixture::new();
+    let home = omp_home(&f);
+    fs::create_dir_all(home.join("skills")).unwrap();
+    let gone = f.0.join("gone");
+    std::os::unix::fs::symlink(&gone, home.join("skills/greeg")).unwrap();
+
+    let out = omp_install(&f, &[]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("hook configuration was applied"),
+        "{out:?}"
+    );
+    assert!(home.join("extensions/greeg.ts").is_file());
+    let skills = home.join("skills/greeg");
+    assert!(
+        fs::symlink_metadata(&skills)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&skills).unwrap(), gone);
+    assert!(!gone.exists());
+}
+
+#[test]
+fn doctor_reports_the_omp_extension_and_skill() {
+    let f = Fixture::new();
+    let doctor = || {
+        let out = f.command(BIN).arg("doctor").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        said(&out)
+    };
+    let report = doctor();
+    assert!(!report.contains("\nskill     omp"), "{report}");
+    assert!(!report.contains("\nextension "), "{report}");
+
+    omp_install(&f, &[]);
+    let report = doctor();
+    assert!(report.contains("\nskill     omp current\n"), "{report}");
+    assert!(report.contains("\nextension omp current\n"), "{report}");
+    assert!(!report.contains("greeg hook omp"), "{report}");
+
+    let ep = omp_home(&f).join("extensions/greeg.ts");
+    fs::write(
+        &ep,
+        format!(
+            "// an older release\n\n// greeg-managed-extension:v1 agent=omp blake3={}\n",
+            blake3::hash(b"// an older release\n").to_hex()
+        ),
+    )
+    .unwrap();
+    let report = doctor();
+    assert!(report.contains("\nextension omp outdated\n"), "{report}");
+    assert!(
+        report.contains("run `greeg hook omp` to update it"),
+        "{report}"
+    );
+
+    // a file greeg did not write and one that cannot be read are told apart
+    fs::write(&ep, "// someone else's extension\n").unwrap();
+    let report = doctor();
+    assert!(
+        report.contains("\nextension omp foreign (left as it is)\n"),
+        "{report}"
+    );
+    assert!(report.contains("was not written by greeg"), "{report}");
+
+    fs::write(&ep, [0xff, 0xfe, b'\n']).unwrap();
+    let report = doctor();
+    assert!(report.contains("\nextension omp unreadable ("), "{report}");
+    assert!(!report.contains("extension omp foreign"), "{report}");
 }

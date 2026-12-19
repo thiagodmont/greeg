@@ -467,8 +467,10 @@ skill error can occur after configuration publication and is reported as such.
 
 ### Generated skill ownership
 
-Both installers inspect `SKILL.md` before editing configuration. Generated text
-ends with a `greeg-managed-skill:v1` HTML comment identifying the agent and a
+The Claude Code and Codex installers inspect `SKILL.md` before editing
+configuration, the omp installer, which has none to edit, before publishing its
+extension. Generated skill text ends with a `greeg-managed-skill:v1` HTML
+comment identifying the agent and a
 BLAKE3 checksum of the generated body. This detects edits; it is not an
 authentication signature against other code running as the same user. Unknown
 marker versions, another agent's marker, checksum mismatches, and unrecognized
@@ -486,8 +488,8 @@ continue. Move a preserved file aside before reinstalling to regenerate it.
 Dry runs report the same ownership decision without writes. `greeg doctor`
 prints a `skill` line for each agent with a skill file (`current`, `outdated`,
 `edited`, or `unreadable` for one the installer would refuse to read) and, for an outdated one, the command that updates it; the skill
-is rewritten only by `greeg hook claude` or `greeg hook codex`, never by a
-search.
+is rewritten only by `greeg hook claude`, `greeg hook codex` or `greeg hook omp`,
+never by a search.
 
 The shared configuration snapshot helper also publishes skill updates atomically
 and checks identity/content before removal under the same persistent per-file
