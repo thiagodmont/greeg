@@ -628,8 +628,9 @@ to keep it there.
   only that stat finds it changed, the detached step after the answer is
   `greeg index --refresh --stat-pass`, which runs the stat pass and publishes
   it, so a later search that does not name the file finds its text; it gives
-  up after waiting 30 seconds for another refresh, and the next search that
-  names the file starts it again); every
+  up after waiting 30 seconds for another refresh, and a later search that
+  names the file starts it again, unless a build is running or a refresh that
+  could not publish backs off); every
   FSEvents check also stats the files the delta segments hold, whether or not
   an event names their directory; and under `--fresh auto` the stat pass
   answers in place of the event check once the last stat pass is more than
