@@ -46,8 +46,27 @@ pub fn run(c: &Common) -> Result<()> {
     )?;
     let canon = std::fs::canonicalize(&root).unwrap_or(root.clone());
     writeln!(w, "root      {}", canon.display())?;
-    let dir = greeg_index::index_dir(&root, c.index_dir.as_deref())?;
     let mut advice: Vec<String> = Vec::new();
+    let dir = match greeg_index::index_dir(&root, c.index_dir.as_deref()) {
+        Ok(dir) => dir,
+        Err(e)
+            if e.chain()
+                .any(|c| c.to_string() == greeg_index::NO_CACHE_DIR) =>
+        {
+            writeln!(
+                w,
+                "index     no cache directory could be derived because HOME is unset or empty; searches scan"
+            )?;
+            write_extra(&mut w)?;
+            write_skills(&mut w, &mut advice)?;
+            write_advice(&mut w, &advice)?;
+            let mut out = crate::stats::Tee(std::io::stdout().lock());
+            out.write_all(&w)?;
+            out.flush()?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let building = greeg_index::lock::marker_held(&dir, greeg_index::lock::Work::Build);
     let manifest = greeg_index::read_manifest(&dir);
     match &manifest {
@@ -283,35 +302,7 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
-    // extra languages
-    let reg = extra::registry();
-    if reg.is_empty() {
-        writeln!(
-            w,
-            "extra     none ({})",
-            extra::lang_dir()
-                .map(|d| d.display().to_string())
-                .unwrap_or_default()
-        )?;
-    } else {
-        let parts: Vec<String> = reg
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                format!(
-                    "{} [{}] {}",
-                    l.name,
-                    l.extensions.join(","),
-                    if sym::extra_ready(i as u8) {
-                        "grammar ✓ query ✓"
-                    } else {
-                        "✗ (grammar or tags.scm unusable; run `greeg lang check`)"
-                    }
-                )
-            })
-            .collect();
-        writeln!(w, "extra     {}", parts.join(" · "))?;
-    }
+    write_extra(&mut w)?;
     // sessions
     let sdir = greeg_index::repo_of(&dir).join("session");
     let (n, bytes) = std::fs::read_dir(&sdir)
@@ -328,6 +319,22 @@ pub fn run(c: &Common) -> Result<()> {
         fmt_size(bytes),
         sdir.display()
     )?;
+    write_skills(&mut w, &mut advice)?;
+    if let Some(m) = &manifest
+        && m.files == 0
+    {
+        advice.push("the index has no files: is --root right, or is everything gitignored?".into());
+    }
+    write_advice(&mut w, &advice)?;
+    let mut out = crate::stats::Tee(std::io::stdout().lock());
+    out.write_all(&w)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The `skill` line, with advice for a skill another version wrote; nothing
+/// when no skill is installed.
+fn write_skills(w: &mut impl Write, advice: &mut Vec<String>) -> Result<()> {
     let skills = crate::hook::skill_states();
     if !skills.is_empty() {
         use crate::hook_skill::State;
@@ -353,17 +360,46 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
-    if let Some(m) = &manifest
-        && m.files == 0
-    {
-        advice.push("the index has no files: is --root right, or is everything gitignored?".into());
-    }
-    for a in &advice {
+    Ok(())
+}
+
+fn write_advice(w: &mut impl Write, advice: &[String]) -> Result<()> {
+    for a in advice {
         writeln!(w, "advice    {a}")?;
     }
-    let mut out = crate::stats::Tee(std::io::stdout().lock());
-    out.write_all(&w)?;
-    out.flush()?;
+    Ok(())
+}
+
+/// The `extra` line: the registered languages, or why there are none.
+fn write_extra(w: &mut impl Write) -> Result<()> {
+    let reg = extra::registry();
+    if reg.is_empty() {
+        writeln!(
+            w,
+            "extra     none ({})",
+            extra::lang_dir()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|why| why)
+        )?;
+    } else {
+        let parts: Vec<String> = reg
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                format!(
+                    "{} [{}] {}",
+                    l.name,
+                    l.extensions.join(","),
+                    if sym::extra_ready(i as u8) {
+                        "grammar ✓ query ✓"
+                    } else {
+                        "✗ (grammar or tags.scm unusable; run `greeg lang check`)"
+                    }
+                )
+            })
+            .collect();
+        writeln!(w, "extra     {}", parts.join(" · "))?;
+    }
     Ok(())
 }
 
@@ -388,7 +424,7 @@ pub fn lang_check(dir: &Path) -> Result<()> {
         "language dir: {}",
         extra::lang_dir()
             .map(|d| d.display().to_string())
-            .unwrap_or_default()
+            .unwrap_or_else(|why| why)
     )?;
     if reg.is_empty() {
         writeln!(

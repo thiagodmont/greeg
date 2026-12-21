@@ -85,11 +85,11 @@ pub struct Config {
 
 /// `~/.config/greeg/config.toml` (the extra-languages directory lives next to it).
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("GREEG_CONFIG_DIR") {
-        return Some(PathBuf::from(d).join("config.toml"));
+    if let Some(d) = greeg_lang::env::path_var("GREEG_CONFIG_DIR") {
+        return Some(d.join("config.toml"));
     }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/greeg/config.toml"))
+    let home = greeg_lang::env::path_var("HOME")?;
+    Some(home.join(".config/greeg/config.toml"))
 }
 
 /// Minimal TOML subset: top-level `key = value` lines with `true`/`false`/integer values.
@@ -200,8 +200,8 @@ pub fn enabled() -> bool {
 
 /// The stats directory: `GREEG_STATS_DIR` or `<cache dir>/stats`.
 pub fn dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("GREEG_STATS_DIR") {
-        return Some(PathBuf::from(d));
+    if let Some(d) = greeg_lang::env::path_var("GREEG_STATS_DIR") {
+        return Some(d);
     }
     greeg_index::cache_base().ok().map(|b| b.join("stats"))
 }
@@ -316,7 +316,7 @@ fn records(dir: &Path, create: bool) -> Result<Option<PrivateDir>> {
     }
     let parent = dir.parent().context("stats directory has no parent")?;
     let name = dir.file_name().context("stats directory has no name")?;
-    let owned = std::env::var_os("GREEG_STATS_DIR").is_none()
+    let owned = greeg_lang::env::path_var("GREEG_STATS_DIR").is_none()
         && greeg_index::cache_base().is_ok_and(|b| dir == b.join("stats"));
     let d = if owned {
         PrivateDir::open(parent, name)

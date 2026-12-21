@@ -152,14 +152,16 @@ fn skill_text(agent: Agent) -> String {
     format!("{SKILL}{notes}")
 }
 
+fn home_dir() -> Result<PathBuf> {
+    greeg_lang::env::path_var("HOME").context("HOME is unset or empty")
+}
+
 fn settings_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".claude/settings.json"))
+    Ok(home_dir()?.join(".claude/settings.json"))
 }
 
 fn skill_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".claude/skills/greeg/SKILL.md"))
+    Ok(home_dir()?.join(".claude/skills/greeg/SKILL.md"))
 }
 
 /// Each agent's installed skill against this build's: `None` for one the
@@ -193,11 +195,10 @@ pub fn skill_states() -> Vec<(&'static str, Option<crate::hook_skill::State>)> {
 
 /// Codex's config directory: `$CODEX_HOME`, else `~/.codex`.
 fn codex_home() -> Result<PathBuf> {
-    if let Some(d) = std::env::var_os("CODEX_HOME").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(d));
+    if let Some(d) = greeg_lang::env::path_var("CODEX_HOME") {
+        return Ok(d);
     }
-    let home = std::env::var_os("HOME").context("HOME not set")?;
-    Ok(PathBuf::from(home).join(".codex"))
+    Ok(home_dir()?.join(".codex"))
 }
 
 /// The settings.json entry. Note: PreToolUse hooks run in parallel and the
@@ -878,6 +879,29 @@ fn reply(agent: Agent) -> Result<()> {
 mod tests {
     use super::*;
     use crate::rewrite::shell_words;
+
+    #[test]
+    fn empty_home_refuses_every_hook_path() {
+        let get = |name: &str| std::env::var_os(name);
+        let saved = (get("HOME"), get("CODEX_HOME"));
+        // SAFETY: no other unit test in this binary reads HOME or CODEX_HOME.
+        unsafe {
+            std::env::set_var("HOME", "");
+            std::env::remove_var("CODEX_HOME");
+        }
+        let results = (settings_path(), skill_path(), codex_home());
+        unsafe {
+            for (name, v) in [("HOME", saved.0), ("CODEX_HOME", saved.1)] {
+                match v {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(results.0.is_err());
+        assert!(results.1.is_err());
+        assert!(results.2.is_err());
+    }
 
     #[test]
     fn command_boundary_newlines_preserve_literal_bytes() {
