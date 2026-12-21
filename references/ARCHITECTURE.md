@@ -771,6 +771,27 @@ read part of the tree gives reason `unreadable`, with no rebuild queued;
 while a failed build backs off, an index that does not exist yet gives
 `build-failed`.
 
+When the index directory cannot be written (reason `read-only`), the inline
+`fresh::apply` of a symbol verb fails. The verb answers from a scan instead of
+exiting 2, and the first such query in a process says once on stderr: `greeg:
+cannot write the index directory DIR (Permission denied (os error 13));
+answering from a scan`. DIR is whichever directory `access(2)` refuses: the
+index directory, else its current generation directory (`g-<epoch>`), where
+deltas are written. `map` and `find` exit 2 with `"reason":"read-only"`, and
+`map` does not wait for a rebuild that was never started. A detached refresh
+that cannot publish writes `REFRESH_FAILED` (the `BuildFailure` shape, with
+`"refresh": true`), a file of its own beside `BUILD_FAILED`, so a refresh never
+removes or replaces a build's record. It backs off like a build, but only
+refreshes wait for it: a failed build does not hold refreshes back, and a
+refresh failure does not hold builds back. A refresh that publishes a delta
+removes it, and so does a successful build. A refresh is spawned only when
+`access(2)` with `W_OK | X_OK` accepts both the index directory and the
+current generation directory (`g-<epoch>`): no record could be written where
+the directory refuses, so no back-off could be kept. The first search after a
+failure says so once on stderr. `doctor` prints whether the index
+directory and its current generation directory can be written, and names the
+one that cannot.
+
 Symbol verbs are the exception. `def`, `refs` and `outline` need the changed
 files' symbols, so they apply the delta inline before answering.
 
@@ -1126,6 +1147,12 @@ recovered, one that read stdin, and one that started its output, which
 reports it as incomplete rather than print its rows twice. A format-version
 mismatch rebuilds. There's no
 migration code, by design.
+
+A detached refresh that cannot publish its delta is recorded in
+`REFRESH_FAILED`, apart from a failed build's `BUILD_FAILED`, and no refresh
+is spawned while that record backs off, or when the index directory or its
+current generation directory fails the `W_OK | X_OK` probe. The searches in
+between answer the changed files from disk.
 
 ## Design decisions
 
