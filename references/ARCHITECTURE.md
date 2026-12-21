@@ -627,15 +627,21 @@ to keep it there.
   a file named on the command line is stat'd before the index answers (when
   only that stat finds it changed, the detached step after the answer is
   `greeg index --refresh --stat-pass`, which runs the stat pass and publishes
-  it, so a later search that does not name the file finds its text); every
+  it, so a later search that does not name the file finds its text; it gives
+  up after waiting 30 seconds for another refresh, and the next search that
+  names the file starts it again); every
   FSEvents check also stats the files the delta segments hold, whether or not
   an event names their directory; and under `--fresh auto` the stat pass
   answers in place of the event check once the last stat pass is more than
   60 seconds old (`STAT_PASS_INTERVAL`, recorded in the manifest as
   `stat_pass_unix_ms`; a manifest without it counts as never). `--explain`
-  shows the age of that stat pass when the event check answered. What
-  remains is this: text written to a file that is held open, was not named
-  and is not yet in a delta segment is found within 60 seconds.
+  shows the age of that stat pass when the event check answered. Under
+  `--no-persist` nothing is published, so only a search that names the file,
+  or one the stat pass answers, finds the text. What remains is this: text
+  written to a file that is held open, was not named and is not yet in a
+  delta segment is found under `--fresh auto` by the first search that runs
+  more than 60 seconds after the last stat pass; `--fresh fsevents` has no
+  such bound.
 
 Only "not found", a file on the way (`ENOTDIR`), a symlink on the way
 (`ELOOP`) or a path the tree cannot hold makes a known file deleted. Any
