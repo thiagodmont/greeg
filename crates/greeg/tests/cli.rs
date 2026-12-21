@@ -3766,6 +3766,38 @@ fn fsevents_answers_edits_and_falls_back_to_stat_when_events_are_lost() {
     check(6, true);
 }
 
+/// A directory renamed away and back is listed again with its
+/// subdirectories: the answers match a scan after each step.
+#[test]
+fn a_directory_renamed_away_and_back_keeps_its_files_under_fresh_stat() {
+    let f = empty_fixture();
+    for i in 0..200 {
+        w(&f.root.join(format!("pad/f{i}.rs")), "fn pad() {}\n");
+    }
+    w(&f.root.join("rn/one/a.txt"), "rn_mark\n");
+    w(&f.root.join("rn/one/deep/b.txt"), "rn_mark\n");
+    f.indexed();
+    let both = "rn/one/a.txt\nrn/one/deep/b.txt\n";
+    let from = f.root.join("rn/one");
+    let to = f.root.join("rn/two");
+    for (step, away) in [(0, true), (1, false)] {
+        if away {
+            fs::rename(&from, &to).unwrap();
+        } else {
+            fs::rename(&to, &from).unwrap();
+        }
+        let o = f.run(&["-l", "rn_mark", "--fresh", "stat", "--stats"]);
+        let scan = f.run(&["-l", "rn_mark", "--no-index"]);
+        assert_eq!(o.status.code(), Some(0), "step {step}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("fresh stat "), "step {step}: {err}");
+        assert_eq!(o.stdout, scan.stdout, "step {step}");
+        if !away {
+            assert_eq!(String::from_utf8_lossy(&o.stdout), both);
+        }
+    }
+}
+
 /// Text written to a file a process still holds open raises no event until
 /// the file is closed: a file named on the command line is stat'd, so the
 /// indexed answer finds it while the writer runs.
