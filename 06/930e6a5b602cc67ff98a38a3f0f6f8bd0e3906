@@ -1,0 +1,33 @@
+crates/greeg-index/src/failure.rs
+  s_d93809c6176f5c::t_4e8fe44697e51c 5-7,15,19,36-39,73-82,91,97-113,116-121,124-125,136-141,148,155-156,163,169,184,186-187,221-317
+crates/greeg-index/src/lib.rs
+  s_d93809c6176f5c::t_963851d09a1f2a 437-451,473-494
+crates/greeg-query/src/indexed.rs
+  s_d93809c6176f5c::t_442f492a1738ba 88,141-189,204,208-229,297-305,395-419,690-692,707-711,759-764,912-925,1652-1663,2629-2711
+crates/greeg/src/doctor.rs
+  s_d93809c6176f5c::t_4786503e338459 214-232,261-285
+crates/greeg/tests/cli.rs
+  s_d93809c6176f5c::t_d58f2d0f2f5434 5235-5462
+references/ARCHITECTURE.md
+  s_d93809c6176f5c::t_e7f3323d60df62 774-794,1151-1156
+references/JSON.md
+  s_d93809c6176f5c::t_127b579d7d5623 60-61
+references/USAGE.md
+  s_d93809c6176f5c::t_4f7928e15a42fb 282-291
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "06930e6a5b602cc67ff98a38a3f0f6f8bd0e3906",
+  "prompts": {},
+  "sessions": {
+    "s_d93809c6176f5c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "99356965-452a-4eb6-ac59-4f27b46c1420",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
