@@ -46,6 +46,7 @@ pub fn run(c: &Common) -> Result<()> {
     )?;
     let canon = std::fs::canonicalize(&root).unwrap_or(root.clone());
     writeln!(w, "root      {}", canon.display())?;
+    let mut advice: Vec<String> = Vec::new();
     let dir = match greeg_index::index_dir(&root, c.index_dir.as_deref()) {
         Ok(dir) => dir,
         Err(e)
@@ -57,6 +58,8 @@ pub fn run(c: &Common) -> Result<()> {
                 "index     no cache directory could be derived because HOME is unset or empty; searches scan"
             )?;
             write_extra(&mut w)?;
+            write_skills(&mut w, &mut advice)?;
+            write_advice(&mut w, &advice)?;
             let mut out = crate::stats::Tee(std::io::stdout().lock());
             out.write_all(&w)?;
             out.flush()?;
@@ -64,7 +67,6 @@ pub fn run(c: &Common) -> Result<()> {
         }
         Err(e) => return Err(e),
     };
-    let mut advice: Vec<String> = Vec::new();
     let building = greeg_index::lock::marker_held(&dir, greeg_index::lock::Work::Build);
     let manifest = greeg_index::read_manifest(&dir);
     match &manifest {
@@ -317,6 +319,22 @@ pub fn run(c: &Common) -> Result<()> {
         fmt_size(bytes),
         sdir.display()
     )?;
+    write_skills(&mut w, &mut advice)?;
+    if let Some(m) = &manifest
+        && m.files == 0
+    {
+        advice.push("the index has no files: is --root right, or is everything gitignored?".into());
+    }
+    write_advice(&mut w, &advice)?;
+    let mut out = crate::stats::Tee(std::io::stdout().lock());
+    out.write_all(&w)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The `skill` line, with advice for a skill another version wrote; nothing
+/// when no skill is installed.
+fn write_skills(w: &mut impl Write, advice: &mut Vec<String>) -> Result<()> {
     let skills = crate::hook::skill_states();
     if !skills.is_empty() {
         use crate::hook_skill::State;
@@ -342,17 +360,13 @@ pub fn run(c: &Common) -> Result<()> {
             }
         }
     }
-    if let Some(m) = &manifest
-        && m.files == 0
-    {
-        advice.push("the index has no files: is --root right, or is everything gitignored?".into());
-    }
-    for a in &advice {
+    Ok(())
+}
+
+fn write_advice(w: &mut impl Write, advice: &[String]) -> Result<()> {
+    for a in advice {
         writeln!(w, "advice    {a}")?;
     }
-    let mut out = crate::stats::Tee(std::io::stdout().lock());
-    out.write_all(&w)?;
-    out.flush()?;
     Ok(())
 }
 
