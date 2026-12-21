@@ -858,6 +858,23 @@ impl Index {
         })
     }
 
+    /// The tracked, non-tombstoned files of the delta segments only: the
+    /// files of `tracked_files` with an id past the base, without walking
+    /// the base records.
+    pub fn delta_files(&self) -> impl Iterator<Item = (u32, &[u8], &FileRec)> + '_ {
+        self.deltas.iter().flat_map(move |seg| {
+            let fv = seg.files();
+            fv.recs().iter().enumerate().filter_map(move |(i, rec)| {
+                let id = seg.first_id + i as u32;
+                if self.tomb.contains(id) {
+                    None
+                } else {
+                    Some((id, fv.path(rec), rec))
+                }
+            })
+        })
+    }
+
     // ---------------------------------------------------------------- symbols
 
     /// Symbols of a live file: (segment-local first symbol id, records).

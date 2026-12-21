@@ -421,6 +421,12 @@ fn walk_new_dir(root: &Path, dir: &[u8], dir_id: u32, ch: &mut Changes) {
     ch.unreliable |= errors.lost();
 }
 
+/// Is the record out of date against the file's current stamp? A record
+/// marked for a recheck is, whatever its stamp says.
+fn stale(rec: &FileRec, st: &Stamp, no_ino: bool) -> bool {
+    !st.same(&rec.stamp(), no_ino) || rec.stamp_flags & format::STAMP_RECHECK != 0
+}
+
 /// Record the stat outcome of one known file. A record marked for a recheck
 /// counts as modified whatever its stamp says.
 fn classify(ch: &mut Changes, id: u32, rel: &[u8], rec: &FileRec, s: Option<Stamp>, no_ino: bool) {
@@ -429,9 +435,7 @@ fn classify(ch: &mut Changes, id: u32, rel: &[u8], rec: &FileRec, s: Option<Stam
             ch.note(rel);
             ch.deleted.push(id);
         }
-        Some(st)
-            if !st.same(&rec.stamp(), no_ino) || rec.stamp_flags & format::STAMP_RECHECK != 0 =>
-        {
+        Some(st) if stale(rec, &st, no_ino) => {
             ch.note(rel);
             ch.modified.push((
                 id,
@@ -792,10 +796,7 @@ pub fn check_fsevents(idx: &Index, root: &Path, threads: usize) -> Option<Change
     let unlisted = idx.unlisted_dirs();
     // a process that holds a file open writes to it without an event until it
     // closes it: the files the deltas hold are stat'd on every check
-    let delta_files: Vec<(u32, &[u8], &FileRec)> = idx
-        .tracked_files()
-        .filter(|f| f.0 >= idx.base.n_files)
-        .collect();
+    let delta_files: Vec<(u32, &[u8], &FileRec)> = idx.delta_files().collect();
     if dirs.is_empty() && unlisted.is_empty() && delta_files.is_empty() {
         ch.ms = t.elapsed().as_secs_f64() * 1e3;
         return Some(ch);
@@ -1026,7 +1027,7 @@ pub fn stat_named(idx: &Index, root: &Path, rels: &[Vec<u8>], ch: &mut Changes) 
             continue;
         }
         let st = Stamp::of(&md);
-        if !st.same(&rec.stamp(), idx.no_ino()) {
+        if stale(rec, &st, idx.no_ino()) {
             ch.note(rel);
             ch.modified.push((
                 id,
@@ -1900,6 +1901,81 @@ mod tests {
             .find(|(_, r, _)| *r == rel)
             .map(|(id, _, _)| id)
             .unwrap_or_else(|| panic!("{rel:?} not live"))
+    }
+
+    /// A record marked for a recheck is stale with an identical stamp, as
+    /// `classify` and `stat_named` both judge it.
+    #[test]
+    fn a_recheck_mark_makes_a_record_stale_with_an_identical_stamp() {
+        let st = Stamp {
+            size: 10,
+            mtime_ns: 1_000,
+            ctime_ns: 2_000,
+            ino: 7,
+            dev: 1,
+        };
+        let mut rec = FileRec {
+            size: 10,
+            mtime_ns: 1_000,
+            ctime_ns: 2_000,
+            ino: 7,
+            dev: 1,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert!(!stale(&rec, &st, false));
+        rec.stamp_flags = format::STAMP_RECHECK;
+        assert!(stale(&rec, &st, false));
+    }
+
+    /// `delta_files` is the delta part of `tracked_files`, tombstones left out.
+    #[test]
+    fn delta_files_are_the_tracked_files_past_the_base() {
+        let (base, root, dir) = tree("delta-files");
+        for i in 0..60 {
+            fs::write(
+                root.join(format!("pkg/f{i}.py")),
+                format!("def f_{i}(): pass\n"),
+            )
+            .unwrap();
+        }
+        build(
+            &root,
+            &dir,
+            &BuildOpts {
+                reader_threads: 1,
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx = Index::open(&dir).unwrap();
+        assert_eq!(idx.delta_files().count(), 0);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            root.join("pkg/f1.py"),
+            "def f_1(): pass\n\ndef one(): pass\n",
+        )
+        .unwrap();
+        let idx = edit_and_apply(&idx, &root, &dir);
+        let first = id_of(&idx, "pkg/f1.py");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(
+            root.join("pkg/f1.py"),
+            "def f_1(): pass\n\ndef two(): pass\n",
+        )
+        .unwrap();
+        let idx = edit_and_apply(&idx, &root, &dir);
+        assert_eq!(idx.deltas.len(), 2);
+        let ids: Vec<u32> = idx.delta_files().map(|f| f.0).collect();
+        let expect: Vec<u32> = idx
+            .tracked_files()
+            .filter(|f| f.0 >= idx.base.n_files)
+            .map(|f| f.0)
+            .collect();
+        assert_eq!(ids, expect);
+        assert_eq!(ids.len(), 1);
+        assert!(!ids.contains(&first), "the superseded id is tombstoned");
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn edit_and_apply(idx: &Index, root: &Path, dir: &Path) -> Index {

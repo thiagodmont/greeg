@@ -3809,11 +3809,13 @@ fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
     w(&f.root.join("ho/log.txt"), "start\n");
     f.indexed();
     settle(&f.root);
-    let mut writer = Command::new("sh")
-        .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 60"])
-        .current_dir(&f.root)
-        .spawn()
-        .expect("start the writer");
+    let mut writer = KillOnDrop(
+        Command::new("sh")
+            .args(["-c", "exec 3>>ho/log.txt; echo needle_open >&3; sleep 60"])
+            .current_dir(&f.root)
+            .spawn()
+            .expect("start the writer"),
+    );
     let log = f.root.join("ho/log.txt");
     for _ in 0..100 {
         if fs::read_to_string(&log).unwrap().contains("needle_open") {
@@ -3840,9 +3842,7 @@ fn a_named_file_held_open_by_a_writer_is_found_under_fsevents() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let unnamed = f.run_env(&["--fresh", "fsevents", "-c", "needle_open"], &cutoff);
-    let running = writer.try_wait().unwrap().is_none();
-    let _ = writer.kill();
-    let _ = writer.wait();
+    let running = writer.0.try_wait().unwrap().is_none();
     assert!(running, "the writer held the file open throughout");
     assert!(deltas() > before, "the detached refresh published nothing");
     assert_eq!(unnamed.status.code(), Some(0), "{unnamed:?}");
@@ -5948,18 +5948,20 @@ fn an_edit_between_two_searches_is_seen() {
     );
 }
 
+/// Kills and reaps the child it holds, also when a test panics.
+struct KillOnDrop(std::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Another process querying in a loop does not make a query stale.
 #[test]
 fn a_process_querying_in_a_loop_does_not_make_another_stale() {
     use std::io::Write;
     let f = fifty_files();
-    struct KillOnDrop(std::process::Child);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let _looper = KillOnDrop(
         std::process::Command::new("sh")
             .arg("-c")
