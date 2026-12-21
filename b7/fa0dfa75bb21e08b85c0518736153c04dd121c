@@ -1,0 +1,23 @@
+crates/greeg/src/doctor.rs
+  s_d93809c6176f5c::t_ec046f578798d2 49,61-62,322-337,363-367
+crates/greeg/tests/hooks.rs
+  s_d93809c6176f5c::t_58ce2f058d9aa3 1226-1250
+references/USAGE.md
+  s_d93809c6176f5c::t_f2a55b068e853d 419-428
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b7fa0dfa75bb21e08b85c0518736153c04dd121c",
+  "prompts": {},
+  "sessions": {
+    "s_d93809c6176f5c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "99356965-452a-4eb6-ac59-4f27b46c1420",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Thiago M. Dolabella <thiago.dmont@gmail.com>"
+    }
+  }
+}
