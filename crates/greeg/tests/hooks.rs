@@ -1223,6 +1223,31 @@ fn a_skill_written_before_the_ownership_marker_is_upgraded_and_removed() {
     }
 }
 
+/// `CODEX_HOME` finds the Codex skill even when no home directory does.
+#[test]
+fn doctor_reports_the_codex_skill_without_a_home_or_cache_directory() {
+    let f = Fixture::new();
+    let skill = f.0.join("home/.codex/skills/greeg/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, include_str!("fixtures/skills/codex-0.5.0.md")).unwrap();
+    let out = f
+        .command(BIN)
+        .arg("doctor")
+        .env("HOME", "")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("GREEG_INDEX_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("no cache directory"), "{report}");
+    assert!(report.contains("\nskill     codex outdated\n"), "{report}");
+    assert!(
+        report.contains("run `greeg hook codex` to update it"),
+        "{report}"
+    );
+}
+
 #[test]
 fn doctor_reports_each_installed_skill_against_this_build() {
     let f = Fixture::new();

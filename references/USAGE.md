@@ -413,6 +413,20 @@ breakdowns and build-to-build comparisons.
 | `GREEG_BUILD_BUDGET_MB` | size the postings an index build buffers may reach before they spill to disk, in MiB; not a limit on the build's memory | 192 |
 | `GREEG_BUILD_BLOCK_KIB` | size of an index component's verified blocks, in KiB | 16 |
 
+An empty value counts as unset for every path variable (`HOME`,
+`XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `CODEX_HOME`, `GREEG_CONFIG_DIR`,
+`GREEG_INDEX_DIR`, `GREEG_LANG_DIR` and `GREEG_STATS_DIR`). `GREEG_LANG_DIR`
+must be an absolute path; greeg refuses a relative one.
+
+Without a usable home directory greeg has no default place for its files. A
+variable that names one still works: `GREEG_CONFIG_DIR` for the config,
+`GREEG_LANG_DIR` for the extra languages, `GREEG_STATS_DIR` for the
+statistics, `GREEG_INDEX_DIR` (or `--index-dir`) for the index and the
+sessions, and on Linux `XDG_CACHE_HOME` for all that lives in the cache
+directory. What no variable names is not read or written. With no directory
+for the index, searches and the symbol verbs scan, while `find` and `map`,
+which need it, fail with `no cache directory: HOME is unset or empty`.
+
 `GREEG_INDEX_DIR` holds one repository's index. Two repositories that share
 it still get correct answers, but each rebuilds the index over the other's
 and scans meanwhile: give each repository its own.

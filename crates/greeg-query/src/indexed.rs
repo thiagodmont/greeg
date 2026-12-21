@@ -634,9 +634,19 @@ pub struct Opened {
 
 /// Open the index for `o.root`, run the freshness check and apply deltas.
 /// `Ok(None)` means no usable index (a background build was spawned when
-/// possible) or that a rebuild is needed for this query.
+/// possible), no cache directory to hold one, or that a rebuild is needed
+/// for this query.
 pub fn open_fresh(o: &Options, threads: usize) -> Result<Option<Opened>> {
-    Ok(open_fresh_with(o, threads, false, &mut || {})?.ok())
+    match open_fresh_with(o, threads, false, &mut || {}) {
+        Ok(r) => Ok(r.ok()),
+        Err(e)
+            if e.chain()
+                .any(|c| c.to_string() == greeg_index::NO_CACHE_DIR) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Options for a verb that reads the index more than once. A search answers

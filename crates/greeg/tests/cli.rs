@@ -3766,6 +3766,38 @@ fn fsevents_answers_edits_and_falls_back_to_stat_when_events_are_lost() {
     check(6, true);
 }
 
+/// A directory renamed away and back is listed again with its
+/// subdirectories: the answers match a scan after each step.
+#[test]
+fn a_directory_renamed_away_and_back_keeps_its_files_under_fresh_stat() {
+    let f = empty_fixture();
+    for i in 0..200 {
+        w(&f.root.join(format!("pad/f{i}.rs")), "fn pad() {}\n");
+    }
+    w(&f.root.join("rn/one/a.txt"), "rn_mark\n");
+    w(&f.root.join("rn/one/deep/b.txt"), "rn_mark\n");
+    f.indexed();
+    let both = "rn/one/a.txt\nrn/one/deep/b.txt\n";
+    let from = f.root.join("rn/one");
+    let to = f.root.join("rn/two");
+    for (step, away) in [(0, true), (1, false)] {
+        if away {
+            fs::rename(&from, &to).unwrap();
+        } else {
+            fs::rename(&to, &from).unwrap();
+        }
+        let o = f.run(&["-l", "rn_mark", "--fresh", "stat", "--stats"]);
+        let scan = f.run(&["-l", "rn_mark", "--no-index"]);
+        assert_eq!(o.status.code(), Some(0), "step {step}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("fresh stat "), "step {step}: {err}");
+        assert_eq!(o.stdout, scan.stdout, "step {step}");
+        if !away {
+            assert_eq!(String::from_utf8_lossy(&o.stdout), both);
+        }
+    }
+}
+
 /// Text written to a file a process still holds open raises no event until
 /// the file is closed: a file named on the command line is stat'd, so the
 /// indexed answer finds it while the writer runs.
@@ -6468,4 +6500,190 @@ fn a_split_file_charges_its_header_once_in_the_estimate() {
         let (a, b, c) = (est("a.txt"), est("b.txt"), est("c.txt"));
         assert_eq!(c - a, 199_000 * (b - a), "{backend:?}: {a} {b} {c}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// empty or relative path variables never resolve against the searched tree
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// greeg in the tree with no index, session or stats directory chosen and
+    /// `HOME` set to `home`; only the variables a test sets stay in the environment.
+    fn bare(&self, home: &str) -> Command {
+        let mut c = greeg();
+        c.current_dir(&self.root)
+            .env("HOME", home)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("GREEG_INDEX_DIR")
+            .env_remove("GREEG_STATS_DIR")
+            .env_remove("GREEG_LANG_DIR");
+        c
+    }
+}
+
+fn tree_listing(root: &Path) -> BTreeSet<PathBuf> {
+    fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            out.insert(e.path());
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), out);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, &mut out);
+    out
+}
+
+fn lang_tree(f: &Fixture, rel: &str) {
+    let dir = f.root.join(rel).join("zz");
+    w(
+        &dir.join("spec.toml"),
+        "name = \"zz\"\nextensions = [\".zz\"]\n",
+    );
+    w(&dir.join("grammar.so"), "placeholder");
+    w(&dir.join("grammar.dylib"), "placeholder");
+    w(&dir.join("tags.scm"), "");
+    w(&f.root.join("a.zz"), "needle\n");
+}
+
+#[test]
+fn an_empty_home_registers_no_language_from_the_tree() {
+    let f = empty_fixture();
+    lang_tree(&f, ".config/greeg/lang");
+    let o = f
+        .bare("")
+        .args(["outline", "a.zz", "--no-index", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("no grammar for this file type"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn an_empty_config_dir_reads_no_config_from_the_tree() {
+    let f = empty_fixture();
+    for i in 0..50 {
+        w(&f.root.join(format!("f{i}.txt")), "needle needle\nneedle\n");
+    }
+    w(&f.root.join("config.toml"), "budget = 1\n");
+    let home = f.base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let run = |config: &str| {
+        let o = f
+            .bare(home.to_str().unwrap())
+            .env("GREEG_CONFIG_DIR", config)
+            .args(["needle", "--no-index", "--no-session"])
+            .env("GREEG_STATS", "0")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert_eq!(run(""), run("/dev/null/greeg-config"));
+}
+
+#[test]
+fn an_empty_home_writes_no_state_into_the_tree() {
+    let f = empty_fixture();
+    w(&f.root.join("a.txt"), "needle\n");
+    let before = tree_listing(&f.root);
+    let o = f
+        .bare("")
+        .args(["needle"])
+        .env("GREEG_STATS", "1")
+        .output()
+        .unwrap();
+    assert!(matches!(o.status.code(), Some(0) | Some(1)));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.txt"));
+    assert_eq!(tree_listing(&f.root), before);
+}
+
+#[test]
+fn an_empty_home_answers_def_from_a_scan_without_writing_into_the_tree() {
+    let f = empty_fixture();
+    w(&f.root.join("a.rs"), "pub fn hello() {}\n");
+    let before = tree_listing(&f.root);
+    let o = f
+        .bare("")
+        .args(["def", "hello", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("a.rs"), "{o:?}");
+    assert_eq!(tree_listing(&f.root), before);
+}
+
+#[test]
+fn an_empty_home_answers_outline_from_a_scan() {
+    let f = empty_fixture();
+    w(&f.root.join("a.rs"), "pub fn hello() {}\n");
+    let o = f
+        .bare("")
+        .args(["outline", "a.rs", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("hello"),
+        "{o:?}"
+    );
+}
+
+#[test]
+fn explain_names_the_missing_cache_directory() {
+    let f = empty_fixture();
+    w(&f.root.join("a.txt"), "needle\n");
+    let o = f
+        .bare("")
+        .args(["needle", "--explain", "--no-session"])
+        .env("GREEG_STATS", "0")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("no cache directory: HOME is unset or empty"),
+        "{err}"
+    );
+}
+
+#[test]
+fn doctor_reports_a_missing_cache_directory() {
+    let f = empty_fixture();
+    lang_tree(&f, "unused");
+    let o = f.bare("").arg("doctor").output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{:?}", o);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("no cache directory"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("extra")), "{out}");
+}
+
+#[test]
+fn a_relative_language_dir_is_refused() {
+    let f = empty_fixture();
+    lang_tree(&f, "rel/dir");
+    let run = |args: &[&str]| {
+        f.bare(f.base.to_str().unwrap())
+            .env("GREEG_LANG_DIR", "rel/dir")
+            .args(args)
+            .env("GREEG_STATS", "0")
+            .output()
+            .unwrap()
+    };
+    let o = run(&["outline", "a.zz", "--no-index", "--no-session"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no grammar for this file type"));
+    let doctor = String::from_utf8_lossy(&run(&["doctor"]).stdout).into_owned();
+    assert!(
+        doctor.contains("extra     none (GREEG_LANG_DIR is not an absolute path: rel/dir)"),
+        "{doctor}"
+    );
+    let check = String::from_utf8_lossy(&run(&["lang", "check", "."]).stdout).into_owned();
+    assert!(check.contains("not an absolute path"), "{check}");
 }
